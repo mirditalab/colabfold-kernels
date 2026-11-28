@@ -426,8 +426,9 @@ def layer_norm(global_config, dtype):
     va = _volta()
     if va.ops_available(cc):
       return differentiable_layer_norm(va.volta_layer_norm)
+  # f16 too where no legacy kernel took it (AF2's recycled pair comes back f16: without, it is upcast whole first)
   if (global_config.get('kernel_backend', 'pallas') == 'pallas'
-      and dtype in (jnp.bfloat16, jnp.float32)):
+      and dtype in (jnp.bfloat16, jnp.float32, jnp.float16)):
     from colabfold_kernels.tri_mul import pallas_layer_norm
     return differentiable_layer_norm(pallas_layer_norm)
   return None
