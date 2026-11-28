@@ -130,7 +130,11 @@ def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1
     # faster below ~half a million elements (AF2's single-sequence MSA, small pairs). Same roundings as the kernel.
     return _xla_transition(xf, ln_scale, ln_offset, w1, b1, w2, b2, keep, eps=eps, add_input=add_input).reshape(x.shape)
   sm80_128 = not rocm and compute_capability() == 80 and c == 128 and hdim % 128 == 0 and m <= 300_000
-  block_m = block_m or (64 if wide or rocm else 128)
+  # the A100 below 16,384 rows (a pair under ~128 residues): 64-row blocks fill more of the GPU, the intermediate in
+  # 128-column chunks - 1.37x at 5,184 rows, and 1.2-1.35x slower from 69,696 up
+  sm80_small = sm80_128 and m < 16_384
+  block_m = block_m or (64 if wide or rocm or sm80_small else 128)
+  chunk = chunk or (128 if sm80_small else None)
   # the A100 at 128 channels: 64-column chunks over 4 warps, 1.09x over 128 x 8 at 528 tokens
   chunk = chunk or (64 if wide or sm80_128 else 32)
   # and at 256 (AF2's MSA): 4 warps, 1.33x over 8 at 135,168 rows
