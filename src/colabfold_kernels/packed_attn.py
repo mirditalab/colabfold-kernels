@@ -29,10 +29,10 @@ GEMM_KEEP = True
 
 @functools.partial(jax.jit, static_argnames=(
     "sm_scale", "column", "block_q", "block_k", "num_warps", "num_stages", "half", "out_dtype", "group", "trim",
-    "cuda"))
+    "cuda", "acc16", "max32"))
 def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, column=False, block_q=None,
                      block_k=None, num_warps=4, num_stages=None, half=None, out_dtype=None, group=None, trim=False,
-                     cuda=True):
+                     cuda=True, acc16=None, max32=None):
   """p [X, Y, G, H, D] (G = 3, or 4 with a gate); bias [H, Sq, Sk] or None; kmask [batch, Sk] bool;
   gate_bias [H, D] when G == 4. Rows: batch X, sequence Y; column: batch Y, sequence X.
   kv [X, Y, 2, H, D], the k and v slots in e4m3, leaves p with q and the gate: both dots then run e4m3.
@@ -122,10 +122,15 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   if gated:
     in_specs += [q_spec(gs), pl.BlockSpec((None, dk), at(lambda i, h, j: (h, 0)))]
     args += [p, gate_bias]
+  # the A100's half path: P.V accumulated in f16 (P <= 1; half the output's registers, as the hand kernel holds it) and the
+  # row maximum taken in f32 (Triton's f16 reduction repacks each pair with byte permutes): 528 tokens 0.93 -> 0.90 ms
+  a100_half = half and not rocm and not fp8 and compute_capability() == 80
+  acc16 = a100_half if acc16 is None else acc16
+  max32 = a100_half if max32 is None else max32
   return pl.pallas_call(
       functools.partial(_kernel, sm_scale=sm_scale, block_q=block_q, block_k=block_k, sq=s, d=D,
                         chunks=chunks, gated=gated, fp8=fp8, prefix=True, half=half, group=group or 1, trim=trim,
-                        log2_bias=log2_bias, biased=biased),
+                        log2_bias=log2_bias, biased=biased, acc16=acc16 and half, max32=max32 and half),
       grid=grid,
       in_specs=in_specs,
       out_specs=o_spec,

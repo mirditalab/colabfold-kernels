@@ -85,7 +85,7 @@ def _chunks(d):
 
 def _kernel(q_ref, k_ref, v_ref, *rest,
             sm_scale, block_q, block_k, sq, d, chunks, gated=False, fp8=False, prefix=False, half=False, group=1,
-            trim=False, log2_bias=False, biased=True):
+            trim=False, log2_bias=False, biased=True, acc16=False, max32=False):
   # gated: a gate [block_q, W] and its bias [W] come first, the output is o * sigmoid(gate + bias)
   # fp8: k and v come in e4m3 (fp8_supported), q is cast here, both dots accumulate in fp32
   # prefix: the row's count of leading key blocks with no masked key comes first; those skip the key mask
@@ -126,8 +126,10 @@ def _kernel(q_ref, k_ref, v_ref, *rest,
   # half: the row sum as p.1 on the tensor cores - in v's padding column d when the head is narrower than its tile,
   # else as a dot of its own, every one of whose 16 columns is the sum
   ones_col = half and chunks[-1][0] + chunks[-1][1] > d
+  # (the ones column carries the row sum in o's accumulator, which is no place for it in f16)
+  acc16 = acc16 and half and not ones_col
   l_i = jnp.zeros(() if ones_col else (block_q, 16) if half else block_q, jnp.float32)
-  os = [jnp.zeros((block_q, w), jnp.float32) for _, w in chunks]
+  os = [jnp.zeros((block_q, w), jnp.float16 if half and acc16 else jnp.float32) for _, w in chunks]
 
   def body(j, carry, tail=False, masked=True):
     # tail: the one key block that runs past Sk; every other block is whole and needs no bounds masks
@@ -183,7 +185,10 @@ def _kernel(q_ref, k_ref, v_ref, *rest,
       qk = jnp.where(km[None, :], qk, NEG16 if kb is None else jnp.where(kb, NEG16, -jnp.inf)[None, :].astype(qk.dtype))
     elif kb is not None:
       qk = jnp.where(kb[None, :], qk, -jnp.inf)
-    m_next = jnp.maximum(m_prev, jnp.max(qk, axis=-1))
+    if max32:
+      m_next = jnp.maximum(m_prev, jnp.max(qk.astype(jnp.float32), axis=-1).astype(jnp.float16))
+    else:
+      m_next = jnp.maximum(m_prev, jnp.max(qk, axis=-1))
     corr = exp2(m_prev.astype(jnp.float32) - m_next.astype(jnp.float32))
     s = sub_exp2_h(qk, jnp.broadcast_to(m_next[:, None], qk.shape))
     l_next = l_prev if ones_col else corr[:, None] * l_prev + _dot(s, jnp.ones((block_k, 16), jnp.float16))
@@ -193,7 +198,11 @@ def _kernel(q_ref, k_ref, v_ref, *rest,
       vc = _load(v_ref.at[sl, pl.dslice(off, w)], m, 0.0).astype(jnp.float16)
       if c is not None and ones_col:
         vc = jnp.where((off + jnp.arange(w) == d)[None, :], jnp.float16(1), vc)
-      o_next.append(corr[:, None] * oc + _dot(s, vc))
+      if acc16:
+        # P.V accumulated in f16 (P <= 1): half the output's registers, as the A100's hand kernel holds it
+        o_next.append(corr.astype(jnp.float16)[:, None] * oc + jnp.dot(s, vc, preferred_element_type=jnp.float16))
+      else:
+        o_next.append(corr[:, None] * oc + _dot(s, vc))
     return o_next, m_next, l_next
 
   carry = (os, m_i, l_i)
@@ -546,5 +555,6 @@ def ref_attn(q, k, v, bias, kmask, sm_scale):
   logits = jnp.where(kmask[:, None, None, :], logits, NEG)
   w = jax.nn.softmax(logits.astype(jnp.float32), axis=-1).astype(v.dtype)
   return jnp.einsum('nhqk,nhkd->nhqd', w, v)
+
 
 
