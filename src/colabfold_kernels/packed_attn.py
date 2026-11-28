@@ -84,6 +84,13 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
       block_q, block_k, num_warps, maxnreg = 64, 32, 2, 128
     elif not biased and column and 256 <= s <= 768:
       block_q, block_k, num_warps, maxnreg = 128, 32, 4, 96
+  # and the extra MSA stack's rows (8 heads of 8, f16, biased): 64 queries x 32 keys on 2 warps, two stages, uncapped,
+  # below 512 tokens from 32 rows - 1,024 rows x 72 / 136 / 264 / 392 / 456 tokens 0.249 -> 0.181, 0.452 -> 0.341,
+  # 0.899 -> 0.773, 1.565 -> 1.389, 2.099 -> 1.751 ms; 3% slower at 528 tokens and 4% at 8 rows
+  elif (half and biased and gate_bias is not None and kv is None and not rocm and H * D == 64 and D == 8 and not column
+        and block_q is None and block_k is None and num_warps is None and maxnreg is None and num_stages is None
+        and compute_capability() == 80 and nb >= 32 and s < 512):
+    block_q, block_k, num_warps, num_stages = 64, 32, 2, 2
   num_warps = num_warps or 4
   # swept on sm_120 at the triangle and MSA shapes: 12-17% over block_q=64; half on the A100: rows 64 x 64, 1.2-1.4x
   # over 128 x 32 (fewer registers, more warps a scheduler), columns as they were when biased, 128 x 64 when unbiased
