@@ -445,11 +445,13 @@ def output_projection(o, w, b, residual=None, keep=None, start=None, *, block_m=
   block_k = min(k, 64)
   cc = compute_capability()
   wide_m = cc == 80 and c == 256 and m >= 4096
-  block_m = block_m or (128 if wide_m else 64)
+  # a single-sequence MSA's rows (a few hundred) at 256 channels: 16-row blocks spread them, 1.25x at 72 rows
+  few_m = cc == 80 and c == 256 and m < 1024
+  block_m = block_m or (128 if wide_m else 16 if few_m else 64)
   # a small pair on the A100 (under 16,384 rows): 8 warps and three stages, 1.11x at 5,184 rows
   small_pair = cc == 80 and c == 128 and m < 16_384
-  num_warps = num_warps or (8 if c > 128 or small_pair else 4)
-  num_stages = num_stages or (3 if wide_m or small_pair else 2)
+  num_warps = num_warps or (4 if few_m else 8 if c > 128 or small_pair else 4)
+  num_stages = num_stages or (3 if wide_m or small_pair or few_m else 2)
   rows = (pl.BlockSpec((block_m, c), lambda i: (i, 0)) if slab is None
           else pl.BlockSpec(residual.shape, lambda i: (0, 0)))
   extra = [] if residual is None else [residual]
