@@ -59,18 +59,21 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   dk = chunks[-1][0] + chunks[-1][1]
   biased = bias is not None
   # the A100's triangle attention (4 heads of 32, f16, biased): Triton's own register choice for a two-tile-a-warp form
-  # (64 queries on 2 warps) halves the warps an SM holds; capped at 112 (regcap) it is the faster form for rows up to
-  # ~768 tokens and columns below 192, and the columns' 128-query form capped at 96 from there. Against the uncapped
-  # forms: rows 0.068 -> 0.063 ms (136), 0.198 -> 0.180 (264), 0.896 -> 0.836 (528); columns 0.073 -> 0.059,
-  # 0.218 -> 0.196, 0.995 -> 0.917, 6.41 -> 6.12 (1,048). (Rows at 1,048: 5.88 uncapped, 5.94 capped.) The CUDA kernel
-  # (cuda_attn) at 136 / 200 / 264 / 528 tokens: 0.061 / 0.120 / 0.166 / 0.742 against these 0.062 / 0.110 / 0.179 / 0.84.
+  # (64 queries on 2 warps) halves the warps an SM holds; capped (regcap) it is the faster form for
+  # rows and for columns below 192, and the columns' 128-query form capped at 96 from there. Against the uncapped
+  # forms, with the row sum 16 columns wide: rows 0.068 -> 0.063 ms (136), 0.198 -> 0.180 (264), 0.896 -> 0.836 (528);
+  # columns 0.073 -> 0.059, 0.218 -> 0.196, 0.995 -> 0.917, 6.41 -> 6.12 (1,048). The CUDA kernel (cuda_attn) at
+  # 264 / 528 / 1,048 tokens: rows 0.165 / 0.744 / 5.01, columns 0.170 / 0.767 / 5.14; these now 0.172 / 0.795 / 5.64 and
+  # 0.190 / 0.869 / 5.91.
   if (half and biased and gate_bias is not None and kv is None and not rocm and H * D == 128 and D == 32
       and block_q is None and block_k is None and num_warps is None and maxnreg is None
       and compute_capability() == 80):
-    if (s < 192) if column else (s <= 768):
-      # (32 queries below 128 tokens: 72 tokens 0.034 -> 0.030 ms, the CUDA kernel's 0.029)
-      block_q, block_k, num_warps, maxnreg = 32 if s < 128 else 64, 32, 2, 112
-    elif column:
+    if not column or s < 192:
+      # (32 queries below 128 tokens: 72 tokens 0.034 -> 0.030 ms, the CUDA kernel's 0.029). With the row sum's dot 8
+      # columns wide (sum_cols) the rows hold at 96 from 192 tokens, at every length: 264 / 528 / 784 / 1,048 tokens
+      # 0.180 -> 0.172, 0.846 -> 0.809, 2.59 -> 2.47, 5.88 -> 5.64 ms
+      block_q, block_k, num_warps, maxnreg = 32 if s < 128 else 64, 32, 2, 112 if column or s < 192 else 96
+    else:
       maxnreg = 96
   # AF2's MSA attention on the A100 (8 heads of 32, f16), capped the same way: rows (biased) 64 queries on 2 warps at 128
   # from 64 MSA rows - 512 rows x 136 / 264 / 528 tokens 0.300 -> 0.268, 0.632 -> 0.575, 1.769 -> 1.602 ms (the CUDA
@@ -167,7 +170,10 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   return pl.pallas_call(
       functools.partial(_kernel, sm_scale=sm_scale, block_q=block_q, block_k=block_k, sq=s, d=D,
                         chunks=chunks, gated=gated, fp8=fp8, prefix=True, half=half, group=group or 1, trim=trim,
-                        log2_bias=log2_bias, biased=biased, acc16=acc16 and half, max32=max32 and half),
+                        log2_bias=log2_bias, biased=biased, acc16=acc16 and half, max32=max32 and half,
+                        # the A100's half path: the row sum's dot one tensor-core tile wide, 8 fewer f32 registers a
+                        # thread and half its rescale - rows 0.847 -> 0.826 ms at 528 tokens, columns 0.916 -> 0.868
+                        sum_cols=8 if a100_half else 16),
       grid=grid,
       in_specs=in_specs,
       out_specs=o_spec,

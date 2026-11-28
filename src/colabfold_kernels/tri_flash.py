@@ -85,7 +85,7 @@ def _chunks(d):
 
 def _kernel(q_ref, k_ref, v_ref, *rest,
             sm_scale, block_q, block_k, sq, d, chunks, gated=False, fp8=False, prefix=False, half=False, group=1,
-            trim=False, log2_bias=False, biased=True, acc16=False, max32=False):
+            trim=False, log2_bias=False, biased=True, acc16=False, max32=False, sum_cols=16):
   # gated: a gate [block_q, W] and its bias [W] come first, the output is o * sigmoid(gate + bias)
   # fp8: k and v come in e4m3 (fp8_supported), q is cast here, both dots accumulate in fp32
   # prefix: the row's count of leading keys before its first masked one comes first; the key blocks wholly inside it
@@ -96,6 +96,7 @@ def _kernel(q_ref, k_ref, v_ref, *rest,
   # trim: after the prefix, the row's count of keys up to its last unmasked one, and the token count past which
   # every query is padding; blocks past the first are skipped, a row with no key or a query past the second writes
   # zeros (a padded row, which averaged its masked keys before)
+  # sum_cols: the columns of the half path's row-sum dot (each one the sum): 8 is a tensor-core tile's width
   bias_ref, *rest = rest if biased else (None, *rest)
   kmask_ref, *rest = rest
   pre_ref, *rest = rest if prefix else (None, *rest)
@@ -129,7 +130,7 @@ def _kernel(q_ref, k_ref, v_ref, *rest,
   ones_col = half and chunks[-1][0] + chunks[-1][1] > d
   # (the ones column carries the row sum in o's accumulator, which is no place for it in f16)
   acc16 = acc16 and half and not ones_col
-  l_i = jnp.zeros(() if ones_col else (block_q, 16) if half else block_q, jnp.float32)
+  l_i = jnp.zeros(() if ones_col else (block_q, sum_cols) if half else block_q, jnp.float32)
   os = [jnp.zeros((block_q, w), jnp.float16 if half and acc16 else jnp.float32) for _, w in chunks]
 
   def body(j, carry, tail=False, masked=True):
@@ -192,7 +193,7 @@ def _kernel(q_ref, k_ref, v_ref, *rest,
       m_next = jnp.maximum(m_prev, jnp.max(qk, axis=-1))
     corr = exp2(m_prev.astype(jnp.float32) - m_next.astype(jnp.float32))
     s = sub_exp2_h(qk, jnp.broadcast_to(m_next[:, None], qk.shape))
-    l_next = l_prev if ones_col else corr[:, None] * l_prev + _dot(s, jnp.ones((block_k, 16), jnp.float16))
+    l_next = l_prev if ones_col else corr[:, None] * l_prev + _dot(s, jnp.ones((block_k, sum_cols), jnp.float16))
     o_next = []
     for oc, (off, w), c in zip(o_prev, chunks, cols):
       m = _and(None if kb is None else kb[:, None], None if c is None else c[None, :])
