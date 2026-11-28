@@ -259,5 +259,22 @@ if compute_capability() is not None and not is_rocm():
   expect("ln_projection p_dtype f16", ph.dtype == jnp.float16 and bh.dtype == dt and rel(ph, pr) < 1e-2,
          f"max rel {rel(ph, pr):.2e}")
 
+# the transition emitting the next module's LayerNorm (the A100's MSA transition kernel): its output the plain
+# kernel's bit for bit, blocks keep leaves out included, and LN(that) in the dtype asked for
+if compute_capability() == 80 and not is_rocm():
+  from colabfold_kernels import transition as tr
+  m, c, hd = 4096 + 37, 256, 1024
+  x, sc, of, ns, no = f(m, c, s=1.), f32(c), f32(c), f32(c), f32(c)
+  w1, b1, w2, b2 = f(c, hd, s=.06), f(hd, s=.1), f(hd, c, s=.03), f(c, s=.1)
+  keep = jnp.asarray((np.arange(m) < 3000).astype(np.float32)).astype(dt)
+  for kp in (None, keep):
+    out, y = tr.fused_transition_ln(x, sc, of, w1, b1, w2, b2, ns, no, kp, ln_dtype=jnp.float16)
+    plain = tr.fused_transition(x, sc, of, w1, b1, w2, b2, kp, add_input=True, block_m=64)
+    want = tr.ref_ln(out.astype(jnp.float32), ns, no, 1e-5)
+    expect(f"fused_transition_ln keep={kp is not None}",
+           out.dtype == dt and y.dtype == jnp.float16 and bool(jnp.all(out == plain))
+           and (kp is None or bool(jnp.all(out[3008:4096] == x[3008:4096]))) and rel(y, want) < 2e-2,
+           f"LN max rel {rel(y, want):.2e}")
+
 print("FAILED" if bad else "all ok")
 sys.exit(bool(bad))

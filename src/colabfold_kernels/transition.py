@@ -89,8 +89,14 @@ def ref_ln(xf, scale, offset, eps):
   return (xf - mean) * jax.lax.rsqrt(var + eps) * scale + offset
 
 
-def _kernel(x_ref, s_ref, o_ref_ln, w1_ref, b1_ref, w2_ref, b2_ref, *refs, eps, m, block_m, chunk, add_input, acc16=False):
-  keep_ref, o_ref = refs if len(refs) == 2 else (None,) + refs
+def _kernel(x_ref, s_ref, o_ref_ln, w1_ref, b1_ref, w2_ref, b2_ref, *refs, eps, m, block_m, chunk, add_input, acc16=False,
+            keep=False, next_ln=False):
+  # next_ln: a LayerNorm's scale and offset follow, and a second output takes LN(the output) from the rows in registers
+  refs = list(refs)
+  keep_ref = refs.pop(0) if keep else None
+  ns_ref, no_ref = (refs.pop(0), refs.pop(0)) if next_ln else (None, None)
+  o_ref = refs.pop(0)
+  y_ref = refs.pop(0) if next_ln else None
   rows = (pl.program_id(0) * block_m + jnp.arange(block_m)) < m
 
   def compute():
@@ -112,11 +118,19 @@ def _kernel(x_ref, s_ref, o_ref_ln, w1_ref, b1_ref, w2_ref, b2_ref, *refs, eps, 
     out = acc + b2_ref[...][None, :].astype(jnp.float32)
     if add_input:
       out = out + x
-    plgpu.store(o_ref, out.astype(o_ref.dtype), mask=rows[:, None])
+    rounded = out.astype(o_ref.dtype)
+    plgpu.store(o_ref, rounded, mask=rows[:, None])
+    if y_ref is not None:
+      plgpu.store(y_ref, ln_rows(rounded.astype(jnp.float32), ns_ref, no_ref, eps).astype(y_ref.dtype),
+                  mask=rows[:, None])
 
   def padding():  # a block keep marks nowhere: zeros; with add_input the output is x's buffer, which holds x already
     if not add_input:
       plgpu.store(o_ref, jnp.zeros(o_ref.shape, o_ref.dtype), mask=rows[:, None])
+    if y_ref is not None:
+      kept = (plgpu.load(x_ref, mask=rows[:, None], other=0.0).astype(jnp.float32) if add_input
+              else jnp.zeros(o_ref.shape, jnp.float32))
+      plgpu.store(y_ref, ln_rows(kept, ns_ref, no_ref, eps).astype(y_ref.dtype), mask=rows[:, None])
 
   unless_padding(keep_ref, rows, compute, padding)
 
@@ -126,10 +140,46 @@ def supported(c, hdim):
   return c & (c - 1) == 0 and 16 <= c <= (128 if is_rocm() else 256) and hdim % 64 == 0
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "add_input", "block_m", "chunk", "num_warps",
-                                             "num_stages", "acc16"))
+def emits_ln(c, hdim, m, dtypes):
+  """Whether fused_transition_ln's kernel is the one fused_transition runs for these shapes: AF2's MSA transition on
+  the A100 where neither CckMsaTransition nor the small pairs' XLA GEMMs take it."""
+  return (not is_rocm() and compute_capability() == 80 and c == 256 and hdim % 64 == 0 and m * c > SMALL_XLA
+          and not (cuda_ops.msa_transition_supported(c, hdim, m, dtypes)
+                   and cuda_ops.available("msa_transition", cuda_ops.MSA_TRANSITION)))
+
+
+@functools.partial(jax.jit, static_argnames=("eps", "ln_dtype"))
+def fused_transition_ln(x, ln_scale, ln_offset, w1, b1, w2, b2, next_scale, next_offset, keep=None, *, eps=1e-5,
+                        ln_dtype=None):
+  """(x + transition(x), LN(that) with next_scale and next_offset in ln_dtype): the residual update and the next
+  module's LayerNorm from the same rows in registers, where that LayerNorm is a pass of its own over the MSA (AF2's
+  next block's row attention). For the shapes emits_ln names."""
+  return fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep, eps=eps, add_input=True,
+                          next_ln=(next_scale, next_offset, jnp.dtype(ln_dtype or x.dtype).name))
+
+
+def ref_transition_ln(x, ln_scale, ln_offset, w1, b1, w2, b2, next_scale, next_offset, keep=None, *, eps=1e-5,
+                      ln_dtype=None):
+  out = ref_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep, eps=eps, add_input=True).astype(x.dtype)
+  return out, ref_ln(out.astype(jnp.float32), next_scale, next_offset, eps).astype(ln_dtype or x.dtype)
+
+
 def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1e-5, add_input=False, block_m=None,
-                     chunk=None, num_warps=None, num_stages=None, acc16=None):
+                     chunk=None, num_warps=None, num_stages=None, acc16=None, next_ln=None):
+  """fused_transition's jitted body takes next_ln's arrays apart from its static dtype."""
+  if next_ln is None:
+    return _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep, eps=eps, add_input=add_input,
+                             block_m=block_m, chunk=chunk, num_warps=num_warps, num_stages=num_stages, acc16=acc16)
+  return _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep, next_ln[0], next_ln[1], eps=eps,
+                           add_input=add_input, block_m=block_m, chunk=chunk, num_warps=num_warps,
+                           num_stages=num_stages, acc16=acc16, ln_dtype=next_ln[2])
+
+
+@functools.partial(jax.jit, static_argnames=("eps", "add_input", "block_m", "chunk", "num_warps",
+                                             "num_stages", "acc16", "ln_dtype"))
+def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_scale=None, next_offset=None, *, eps=1e-5,
+                      add_input=False, block_m=None, chunk=None, num_warps=None, num_stages=None, acc16=None,
+                      ln_dtype=None):
   """x [..., C]; ln_scale/ln_offset [C]; w1 [C, H]; b1 [H]; w2 [H, C]; b2 [C]. Returns x's shape.
 
   add_input returns x + transition(x), the residual update, from the tile already loaded.
@@ -142,14 +192,15 @@ def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1
   m = xf.shape[0]
   # swept on sm_120 and gfx1151: the fp32 [block_m, C] accumulator lives in registers
   wide, rocm = c > 128, is_rocm()
-  if (not rocm and add_input and block_m is None and compute_capability() == 80
+  emit = next_scale is not None
+  if (not rocm and add_input and block_m is None and compute_capability() == 80 and not emit
       and cuda_ops.msa_transition_supported(c, hdim, m, (x.dtype, w1.dtype, b1.dtype, w2.dtype, b2.dtype))
       and cuda_ops.available("msa_transition", cuda_ops.MSA_TRANSITION)):
     # AF2's MSA transition on the A100: cuBLASLt's GEMMs with the bias, ReLU and residual in their epilogues, 1.15x the
     # fused kernel (whose 16 x 256 output a warp reads each weight fragment for one MMA). keep: every row is computed,
     # as the kernel computes a live block's
     return cuda_ops.msa_transition(xf, ln_scale, ln_offset, w1, b1, w2, b2, eps=eps).reshape(x.shape)
-  if not rocm and compute_capability() == 80 and m * c <= SMALL_XLA and block_m is None:
+  if not rocm and compute_capability() == 80 and m * c <= SMALL_XLA and block_m is None and not emit:
     # a few row blocks stream the whole weights through one or two SMs: on the A100 cuBLAS's split GEMMs are 5-12x
     # faster below ~half a million elements (AF2's single-sequence MSA, small pairs). Same roundings as the kernel.
     return _xla_transition(xf, ln_scale, ln_offset, w1, b1, w2, b2, keep, eps=eps, add_input=add_input).reshape(x.shape)
@@ -172,20 +223,25 @@ def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1
   num_stages = num_stages or (1 if wide or rocm else 2)
   assert c & (c - 1) == 0 and 16 <= c <= 256 and hdim % 64 == 0, (c, hdim)
   vec = lambda n: pl.BlockSpec((n,), lambda i: (0,))
+  rows = pl.BlockSpec((block_m, c), lambda i: (i, 0))
   out = pl.pallas_call(
-      functools.partial(_kernel, eps=eps, m=m, block_m=block_m, chunk=chunk, add_input=add_input, acc16=acc16),
+      functools.partial(_kernel, eps=eps, m=m, block_m=block_m, chunk=chunk, add_input=add_input, acc16=acc16,
+                        keep=keep is not None, next_ln=emit),
       grid=(pl.cdiv(m, block_m),),
-      in_specs=[pl.BlockSpec((block_m, c), lambda i: (i, 0)), vec(c), vec(c),
+      in_specs=[rows, vec(c), vec(c),
                 pl.BlockSpec((c, hdim), lambda i: (0, 0)), vec(hdim),
                 pl.BlockSpec((hdim, c), lambda i: (0, 0)), vec(c)]
-           + ([] if keep is None else [pl.BlockSpec((block_m,), lambda i: (i,))]),
-      out_specs=pl.BlockSpec((block_m, c), lambda i: (i, 0)),
-      out_shape=jax.ShapeDtypeStruct((m, c), x.dtype),
+           + ([] if keep is None else [pl.BlockSpec((block_m,), lambda i: (i,))])
+           + ([vec(c), vec(c)] if emit else []),
+      out_specs=[rows, rows] if emit else rows,
+      out_shape=([jax.ShapeDtypeStruct((m, c), x.dtype), jax.ShapeDtypeStruct((m, c), jnp.dtype(ln_dtype))] if emit
+                 else jax.ShapeDtypeStruct((m, c), x.dtype)),
       input_output_aliases={0: 0} if add_input else {},
       compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=num_stages),
       name="fused_transition",
-  )(xf, ln_scale, ln_offset, w1, b1, w2, b2, *([] if keep is None else [keep.reshape(m)]))
-  return out.reshape(x.shape)
+  )(xf, ln_scale, ln_offset, w1, b1, w2, b2, *([] if keep is None else [keep.reshape(m)]),
+    *([next_scale, next_offset] if emit else []))
+  return (out[0].reshape(x.shape), out[1].reshape(x.shape)) if emit else out.reshape(x.shape)
 
 
 SMALL_XLA = 1 << 19

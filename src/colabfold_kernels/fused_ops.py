@@ -202,6 +202,19 @@ def transition(global_config, dtype, num_channel, num_intermediate):
   return differentiable_via(t.fused_transition, t.ref_transition, nondiff=('eps', 'add_input'))
 
 
+def transition_ln(global_config, dtype, num_channel, num_intermediate, rows):
+  """-> f(x, ln_scale, ln_offset, w1, b1, w2, b2, next_scale, next_offset, keep=None, *, eps, ln_dtype) ->
+  (x + transition(x), LN(that)) or None: the transition emitting the next module's LayerNorm, where its own kernel
+  runs (transition.emits_ln: AF2's MSA transition on the A100 without colabfold_cuda_kernels)."""
+  if not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None:
+    return None
+  from colabfold_kernels import transition as t
+  from colabfold_kernels.grads import differentiable_via
+  if not (t.supported(num_channel, num_intermediate) and t.emits_ln(num_channel, num_intermediate, rows, (dtype,))):
+    return None
+  return differentiable_via(t.fused_transition_ln, t.ref_transition_ln, nondiff=('eps', 'ln_dtype'))
+
+
 def glu_transition(global_config, dtype, num_channel, num_intermediate):
   """-> f(x, ln_scale, ln_offset, wa, wb, wo, keep=None, *, eps, add_input) or None: AF3's whole swish-GLU transition."""
   if not _pallas_half(global_config, dtype):
