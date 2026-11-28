@@ -319,7 +319,13 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   # 1.15-2.08x over 64 x 4 up to 128 channels, 32 x 4 1.15x at 256 (where 64 x 4 is 2.4x slower); on sm_120 at 128 channels
   # 64 x 8 is 1.39x over 32 x 8 at 1,024 tokens (1.45 -> 1.04 ms) and 1.37x at 512 (weights re-read from L2 per block)
   if block_m is None or num_warps is None:
-    if cc == 80 and a <= 128 and SLOT_LOOP and w is not None and not f8_slots:
+    if cc == 80 and a <= 128 and m < 16_384 and w is not None and not f8_slots:
+      # a small pair (under 16,384 rows): 64-row blocks on 8 warps fill more of the GPU, 1.31x at 5,184 rows
+      m_, w_ = 64, 8
+    elif cc == 80 and a <= 128 and m < 16_384 and w is None:
+      # the bias heads alone (the MSA row attention's pair bias) of a small pair: 32 x 4, 1.21x at 5,184 rows
+      m_, w_ = 32, 4
+    elif cc == 80 and a <= 128 and SLOT_LOOP and w is not None and not f8_slots:
       # the slot loop holds one slot's accumulator: 128 x 4 at the triangle attention's 4 x 128, 1.21x over 128 x 8 unrolled
       m_, w_ = 128, 4
     elif cc == 80 and a <= 128:
@@ -440,8 +446,10 @@ def output_projection(o, w, b, residual=None, keep=None, start=None, *, block_m=
   cc = compute_capability()
   wide_m = cc == 80 and c == 256 and m >= 4096
   block_m = block_m or (128 if wide_m else 64)
-  num_warps = num_warps or (8 if c > 128 else 4)
-  num_stages = num_stages or (3 if wide_m else 2)
+  # a small pair on the A100 (under 16,384 rows): 8 warps and three stages, 1.11x at 5,184 rows
+  small_pair = cc == 80 and c == 128 and m < 16_384
+  num_warps = num_warps or (8 if c > 128 or small_pair else 4)
+  num_stages = num_stages or (3 if wide_m or small_pair else 2)
   rows = (pl.BlockSpec((block_m, c), lambda i: (i, 0)) if slab is None
           else pl.BlockSpec(residual.shape, lambda i: (0, 0)))
   extra = [] if residual is None else [residual]
