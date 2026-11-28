@@ -47,3 +47,24 @@ def test_trimul_matches_reference(n, incoming, mask_dtype):
   u = (want - x.astype(jnp.float32))[:live, :live]
   # bf16 operands and output: the Pallas path reads 5.2e-3 here, this 4.0e-3
   assert float(jnp.sqrt((d ** 2).mean() / (u ** 2).mean())) < 6e-3
+
+
+@pytest.mark.skipif(not cuda_ops.tri_attn_in_available(), reason="needs colabfold_cuda_kernels' CckTriAttnIn")
+@pytest.mark.parametrize('n', [96, 264])
+@pytest.mark.parametrize('column', [False, True])
+def test_tri_attn_in_matches_reference(n, column):
+  """CckTriAttnIn's packed q/k/v/gate and its log2-domain bias, transposed for columns."""
+  k = jax.random.split(jax.random.PRNGKey(1), 8)
+  x = jax.random.normal(k[0], (n, n, 128)).astype(jnp.bfloat16)
+  ls, lo = 1 + .1 * jax.random.normal(k[1], (128,)), .1 * jax.random.normal(k[2], (128,))
+  w = (.09 * jax.random.normal(k[3], (128, 4, 4, 32))).astype(jnp.bfloat16)
+  wb = (.09 * jax.random.normal(k[4], (128, 4))).astype(jnp.bfloat16)
+  y = _ln(x.astype(jnp.float32), ls, lo)
+  p_want = jnp.einsum('ijc,cghd->ijghd', y, w.astype(jnp.float32))
+  b_want = jnp.einsum('ijc,ch->hij', y, wb.astype(jnp.float32)) * 1.4426950408889634
+  if column:
+    b_want = jnp.swapaxes(b_want, 1, 2)
+  p, b = jax.jit(lambda *a: cuda_ops.tri_attn_in(*a, eps=1e-5, column=column))(x, ls, lo, w, wb)
+  rel = lambda got, want: float(jnp.sqrt(((got.astype(jnp.float32) - want) ** 2).mean() / (want ** 2).mean()))
+  assert rel(p, p_want) < 1e-3
+  assert rel(b[:, :, :n], b_want) < 1e-3          # (rows past n are padding, unwritten)

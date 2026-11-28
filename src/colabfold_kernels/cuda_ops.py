@@ -9,6 +9,7 @@ import numpy as np
 
 MSA_TRANSITION = "CckMsaTransition"
 TRIMUL_IN, TRIMUL_OUT = "CckTriMulIn", "CckTriMulOut"
+TRI_ATTN_IN = "CckTriAttnIn"
 # a local build of the library, for development: set before the first call
 LIB = None
 # cuBLASLt's workspace a call
@@ -94,3 +95,32 @@ def trimul_out(prod, t2, x, ln_scale, ln_offset, wo, bo, *, eps, add_input):
       prod.astype(jnp.bfloat16), t2, x, ln_scale.astype(jnp.float32), ln_offset.astype(jnp.float32),
       wo.astype(jnp.float16).reshape(-1, 8, 16).transpose(1, 0, 2).reshape(-1), bo.astype(jnp.float32),
       eps=np.float32(eps), add_input=bool(add_input))
+
+
+def tri_attn_in_supported(a, heads, key_dim, n, dtype):
+  """The triangle attention's projection: 128 channels, 32-wide heads (up to 16), a bf16 pair a multiple of 8 long."""
+  return (a == 128 and key_dim == 32 and heads * key_dim == 128 and n % 8 == 0 and n >= TRIMUL_MIN_N
+          and dtype == jnp.bfloat16)
+
+
+def tri_attn_in_available():
+  return available("tri_attn_in", TRI_ATTN_IN)
+
+
+def tri_attn_in(x, ln_scale, ln_offset, w, wb, *, eps, column):
+  """LN(x) for x [n, n, 128] bf16 -> p [n, n, 4, H, 32] f16 (q, k, v, gate: w [128, 4, H, 32]) and the pair bias
+  LN(x) wb [128, H] as CckAttention takes it (cuda_attn.attention's bias_log2): f16, scaled by log2(e), [H, n, ld] -
+  [h, i, j] from pair row (i, j), or from (j, i) with column; ld n, or n padded to 64 (unwritten) from SMALL_N tokens."""
+  n, a = x.shape[0], x.shape[2]
+  heads, kd = w.shape[2], w.shape[3]
+  wb = jnp.pad(wb.astype(jnp.float16), ((0, 0), (0, 16 - heads)))
+  from colabfold_kernels.cuda_attn import SMALL_N
+  # rows padded to 64 keys from SMALL_N on, as cuda_attn pads them (left unwritten: CckAttention reads no key from n on): unpadded, the A100's
+  # attention at 528 tokens is 3% slower
+  ld = -(-n // 64) * 64 if n >= SMALL_N else n
+  p, bias = jax.ffi.ffi_call(TRI_ATTN_IN, (jax.ShapeDtypeStruct((n, n, 4, heads, kd), jnp.float16),
+                                           jax.ShapeDtypeStruct((heads, n, ld), jnp.float16)), vmap_method="sequential")(
+      x, ln_scale.astype(jnp.float32), ln_offset.astype(jnp.float32), w.astype(jnp.float16).reshape(-1), wb.reshape(-1),
+      eps=np.float32(eps), column=bool(column))
+  return p, bias
+
