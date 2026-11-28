@@ -18,6 +18,8 @@ import jax.numpy as jnp
 from colabfold_kernels.tri_flash import LOG2E
 
 TARGET = "CckAttention"
+# the kernel's single-launch form below this many tokens (attention.cu's SMALL_N): it reads the bias in bf16
+SMALL_N = 256
 # a local build of the library, for development: set before the first call
 LIB = None
 
@@ -65,7 +67,12 @@ def attention(p, bias, kmask, gate_bias, *, sm_scale, column, out_dtype, trim=Fa
   s = X if column else Y
   if bias is None:
     b = jnp.zeros((0,), jnp.float16)
+  elif s < SMALL_N and bias.dtype == jnp.bfloat16:
+    # as given: the kernel takes it into the log2 domain itself (its conversion here would be a launch of its own,
+    # which is what a small call costs); rows of 8 for its 16-byte copies, which ColabFold's lengths already are
+    b = bias if s % 8 == 0 else jnp.pad(bias, ((0, 0), (0, 0), (0, -s % 8)))
   else:
+    # rows padded to 64 keys: a key block's slice of the bias does not straddle one more 32-byte sector
     sp = -(-s // 64) * 64
     b = jnp.pad((bias.astype(jnp.float32) * LOG2E).astype(jnp.float16), ((0, 0), (0, 0), (0, sp - s)))
   nb = Y if column else X
