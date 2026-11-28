@@ -69,8 +69,8 @@ def attention(p, bias, kmask, gate_bias, *, sm_scale, column, out_dtype, trim=Fa
     sp = -(-s // 64) * 64
     b = jnp.pad((bias.astype(jnp.float32) * LOG2E).astype(jnp.float16), ((0, 0), (0, 0), (0, sp - s)))
   nb = Y if column else X
-  # the second output is the kernel's workspace: each batch's last unmasked and first masked key
+  # the second output is the kernel's workspace: each batch's last unmasked and first masked key, and a flag
   return jax.ffi.ffi_call(TARGET, (jax.ShapeDtypeStruct((X, Y, H, D), out_dtype),
-                                   jax.ShapeDtypeStruct((2 * nb,), jnp.int32)), vmap_method="sequential")(
+                                   jax.ShapeDtypeStruct((2 * nb + 2,), jnp.int32)), vmap_method="sequential")(
       p, b, kmask, _limit(kmask) if trim else jnp.zeros((1,), jnp.int32), gate_bias.astype(jnp.float32).reshape(-1),
       scale=np.float32(sm_scale), column=bool(column), trim=bool(trim))[0]
