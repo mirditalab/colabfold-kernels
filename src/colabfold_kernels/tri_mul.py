@@ -107,13 +107,25 @@ def _ln_gdp_kernel(x_ref, s_ref, offset_ref, wpl_ref, bpl_ref, wgl_ref, bgl_ref,
 
 
 def _ln_gdp_persistent_kernel(x_ref, wp_ref, wg_ref, fold_ref, mask_ref, ol_ref, or_ref, *,
-                              activation, eps, m, block_m, width, streams):
+                              activation, eps, m, block_m, width, streams, raw=False, raw_or=None):
   # _ln_gdp_kernel, persistent: program (stream, group) owns `width` output columns of one half and every streams-th
   # row block, loading its weights once; the LN is folded into them (_ln_gdp_persistent), so raw rows feed the MMA
+  # raw: fold_ref is [scale, offset] [2, K] and bias [2, P] follows it, the fold (_fold's) done here, once a program
   stream, group = pl.program_id(0), pl.program_id(1)
   cols = pl.ds(pl.multiple_of(group * width, width), width)
-  wp_s, wg_s = wp_ref[:, cols], wg_ref[:, cols]
-  sum_p, sum_g, bias_p, bias_g = (fold_ref[i, cols] for i in range(4))
+  if raw:
+    bias_ref, mask_ref, ol_ref, or_ref = mask_ref, ol_ref, or_ref, raw_or
+    scale, offset = fold_ref[0, :].astype(jnp.float32), fold_ref[1, :].astype(jnp.float32)
+    folded = []
+    for w_ref, j in ((wp_ref, 0), (wg_ref, 1)):
+      w = w_ref[:, cols].astype(jnp.float32)
+      ws = (scale[:, None] * w).astype(x_ref.dtype)
+      folded.append((ws, jnp.sum(ws.astype(jnp.float32), axis=0),
+                     jnp.sum(offset[:, None] * w, axis=0) + bias_ref[j, cols].astype(jnp.float32)))
+    (wp_s, sum_p, bias_p), (wg_s, sum_g, bias_g) = folded
+  else:
+    wp_s, wg_s = wp_ref[:, cols], wg_ref[:, cols]
+    sum_p, sum_g, bias_p, bias_g = (fold_ref[i, cols] for i in range(4))
   left = ol_ref.shape[0] // width  # groups writing the left half; the rest write the right
   out_cols = pl.ds(pl.multiple_of(group % left * width, width), width)
 
@@ -152,6 +164,7 @@ def _ln_gdp_persistent_kernel(x_ref, wp_ref, wg_ref, fold_ref, mask_ref, ol_ref,
 
 # swept on sm_120 at c = 128 (N = 256 and 1024): two programs per SM, 64 columns each; more of either was slower
 _PERSISTENT_WIDTH, _PERSISTENT_PER_SM = 64, 2
+FOLD_IN_KERNEL = True
 
 
 def _persistent_supported(k, ci):
@@ -167,6 +180,19 @@ def _ln_gdp_persistent(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps, blo
   width = 128 if compute_capability() == 80 else _PERSISTENT_WIDTH
   groups = 2 * ci // width
   streams = max(1, min(pl.cdiv(M, block_m), multiprocessor_count() * _PERSISTENT_PER_SM // groups))
+  if FOLD_IN_KERNEL and M <= 131_072:
+    # the fold in the kernel, from the raw weights: two fewer launches a call (a reduction and a stack in XLA), which
+    # is what a small pair's call costs; on a large one each program's fold costs more than the launches (528^2: 4%)
+    def call(x_ref, wp_ref, wg_ref, st_ref, b_ref, mask_ref, ol_ref, or_ref):
+      return _ln_gdp_persistent_kernel(x_ref, wp_ref, wg_ref, st_ref, b_ref, mask_ref, ol_ref, raw=True, raw_or=or_ref,
+                                       activation=jax.nn.sigmoid, eps=eps, m=M, block_m=block_m, width=width,
+                                       streams=streams)
+    return pl.pallas_call(
+        call,
+        grid=(streams, groups),
+        out_shape=[jax.ShapeDtypeStruct((ci, M), x.dtype)] * 2,
+        compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1), name="ln_gated_dual_proj",
+    )(x, wp, wg, jnp.stack([ln_scale, ln_offset]), jnp.stack([bp, bg]), mask)
   (wp_s, fp), (wg_s, fg) = _fold(wp, ln_scale, ln_offset, bp, x.dtype), _fold(wg, ln_scale, ln_offset, bg, x.dtype)
   fold = jnp.stack([fp[0], fg[0], fp[1], fg[1]])
   return pl.pallas_call(
