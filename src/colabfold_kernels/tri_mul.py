@@ -15,6 +15,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
 from colabfold_kernels.device import compute_capability, is_rocm, multiprocessor_count, shared_memory_limit
+from colabfold_kernels import regcap
 from colabfold_kernels.transition import fast, ln_rows, ref_ln, sigmoid, tanh_sigmoid, unless_padding
 from colabfold_kernels.tri_flash import e4m3
 
@@ -507,7 +508,7 @@ def _epilogue_kernel(x_ref, a_ref, s_ref, o_ref_ln, wo_ref, bo_ref, wg_ref, bg_r
   refs = (x_ref, a_ref, s_ref, o_ref_ln, wo_ref, bo_ref, wg_ref, bg_ref, as_ref, ao_ref, r_ref, o_ref, rows, xrows,
           eps)
   compute = (functools.partial(_epilogue_rows, *refs, input_ln, add_input, tanh_gate) if chunk is None
-             else functools.partial(_epilogue_stream_rows, *refs, chunk, input_ln, add_input))
+             else functools.partial(_epilogue_stream_rows, *refs, chunk, input_ln, add_input, tanh_gate))
 
   def padding():  # rows keep leaves out: zeros, or the residual (add_input's raw input), which the aliased output holds
     if not (add_input or r_ref is not None):
@@ -535,7 +536,7 @@ def _epilogue_rows(x_ref, a_ref, s_ref, o_ref_ln, wo_ref, bo_ref, wg_ref, bg_ref
 
 
 def _epilogue_stream_rows(x_ref, a_ref, s_ref, o_ref_ln, wo_ref, bo_ref, wg_ref, bg_ref, as_ref, ao_ref, r_ref, o_ref,
-                          rows, xrows, eps, chunk, input_ln, add_input):
+                          rows, xrows, eps, chunk, input_ln, add_input, tanh_gate=False):
   # _epilogue_rows for widths whose whole weights do not fit: the normed rows stay, the output columns stream
   x = plgpu.load(x_ref, mask=xrows[None, :], other=0.0).astype(jnp.float32).T
   y = ln_rows(x, s_ref, o_ref_ln, eps).astype(wo_ref.dtype)
@@ -546,7 +547,8 @@ def _epilogue_stream_rows(x_ref, a_ref, s_ref, o_ref_ln, wo_ref, bo_ref, wg_ref,
   def body(j, carry):
     js = pl.ds(pl.multiple_of(j * chunk, chunk), chunk)
     out = _dot(y, wo_ref[:, js]) + bo_ref[js][None, :].astype(jnp.float32)
-    out = out * sigmoid(_dot(a, wg_ref[:, js]) + bg_ref[js][None, :].astype(jnp.float32))
+    gate = _dot(a, wg_ref[:, js]) + bg_ref[js][None, :].astype(jnp.float32)
+    out = out * fast(tanh_sigmoid if tanh_gate else jax.nn.sigmoid)(gate)
     if r_ref is not None:
       out = out + plgpu.load(r_ref.at[:, js], mask=rows[:, None], other=0.0).astype(jnp.float32)
     if add_input:
@@ -587,7 +589,13 @@ def _epilogue(x_cm, act, params, extra, dtype, *, eps, block_m, num_warps, num_s
   c, m = x_cm.shape
   ca, o = act.shape[1], params[2].shape[1]
   stream = not epilogue_supported(c, ca, o)
-  if stream:
+  maxnreg = None
+  if not stream and c == ca == o == 128 and block_m == 64 and num_warps == 4 and compute_capability() == 80:
+    # AF2's triangle on the A100: the whole-tile form wants every register a thread has (any cap on it spills); with
+    # the output columns in two halves a 160-register cap holds, and more warps stay resident - 136 / 528 / 1,048
+    # tokens 0.041 -> 0.037, 0.332 -> 0.314, 1.21 -> 1.15 ms, 264 level (0.100)
+    stream, chunk, num_stages, maxnreg = True, 64, 1, 160
+  elif stream:
     (block_m, num_warps, chunk), num_stages = _STREAM, 1
     # Triton on NVIDIA stages ~5 bytes a row and channel in shared memory (64 rows x 512: 160 KB): rows to fit the card
     smem = None if is_rocm() else shared_memory_limit()
@@ -613,6 +621,7 @@ def _epilogue(x_cm, act, params, extra, dtype, *, eps, block_m, num_warps, num_s
       input_output_aliases={1: 0} if add_input else ({2 + len(params): 0} if extra else {}),
       compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=num_stages),
       name="trimul_epilogue",
+      metadata=regcap.metadata(maxnreg),
   )(x_cm, act, *params, *extra, *([] if keep is None else [keep.reshape(m)]))
 
 

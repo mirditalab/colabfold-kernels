@@ -290,7 +290,7 @@ def ln_projection_supported(a, n=None):
 
 
 def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, heads, f8_slots, f8_scales, keep, slab,
-                    bias_dot, slab_loop=False):
+                    bias_dot, slab_loop=False, columns=128):
   # refs: w [slots, a, n] if slots, wb [a, heads padded] (bias_dot) or [heads, a] if heads, keep [block_m] if keep, then
   # the outputs in the same order, the e4m3 one last
   refs = list(refs)
@@ -313,7 +313,7 @@ def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, hea
     half = [g for g in range(slots) if g not in f8_slots]
     n = w_ref.shape[2] if slots else 0
     # a slot past 128 columns as several dots on the same normed tile: a whole one would outgrow shared memory
-    chunk = min(n, 128)
+    chunk = min(n, columns)
     loop = slots and not f8_slots and slab_loop
     if loop:
       # the slots as a loop, not unrolled: one slot's accumulator live at a time (the unrolled form spills on the A100)
@@ -385,6 +385,7 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   # swept on the L40S at the triangle attention's 4 x 128 outputs: 30% over 64 rows x 4 warps; on the A100 128 x 8 is
   # 1.15-2.08x over 64 x 4 up to 128 channels, 32 x 4 1.15x at 256 (where 64 x 4 is 2.4x slower); on sm_120 at 128 channels
   # 64 x 8 is 1.39x over 32 x 8 at 1,024 tokens (1.45 -> 1.04 ms) and 1.37x at 512 (weights re-read from L2 per block)
+  columns, maxnreg = 128, None
   if block_m is None or num_warps is None:
     if cc == 80 and a <= 128 and m < 16_384 and w is not None and not f8_slots:
       # a small pair (under 16,384 rows): 64-row blocks on 8 warps fill more of the GPU, 1.31x at 5,184 rows
@@ -398,6 +399,10 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
     elif cc == 80 and a <= 128 and SLOT_LOOP and w is not None and not f8_slots:
       # the slot loop holds one slot's accumulator: 128 x 4 at the triangle attention's 4 x 128, 1.21x over 128 x 8 unrolled
       m_, w_ = 128, 4
+      # and up to 500,000 rows a slot's columns 32 at a time under a 160-register cap: 392 / 456 / 528 / 656 tokens
+      # 0.216 -> 0.204, 0.274 -> 0.266, 0.353 -> 0.338, 0.514 -> 0.507 ms; level at 784 and 2% slower from 920
+      if m < 500_000 and block_m is None and num_warps is None:
+        columns, maxnreg = 32, 160
     elif cc == 80 and a <= 128:
       m_, w_ = 128, 8
     elif cc == 80:
@@ -439,13 +444,15 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   out = pl.pallas_call(
       functools.partial(_ln_proj_kernel, eps=eps, m=m, block_m=block_m, slots=slots, heads=heads,
                         f8_slots=f8_slots, f8_scales=f8_scales, keep=keep is not None, bias_dot=bias_dot,
-                        slab=None if slab is None else slab[1:], slab_loop=SLOT_LOOP and cc == 80 and a <= 128),
+                        slab=None if slab is None else slab[1:], slab_loop=SLOT_LOOP and cc == 80 and a <= 128,
+                        columns=columns),
       grid=(pl.cdiv(m, block_m),),
       in_specs=in_specs,
       out_specs=out_specs,
       out_shape=out_shape,
       compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=num_stages),
       name="ln_projection",
+      metadata=regcap.metadata(maxnreg),
   )(x, ln_scale, ln_offset, *args)
   out = list(out)
   p, b = (out.pop(0) if slots else None), (out.pop(0) if heads else None)

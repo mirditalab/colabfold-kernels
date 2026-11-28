@@ -218,8 +218,9 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
   num_warps = num_warps or (8 if wide and not sm80_wide else 4)
   # and its second dot accumulated in f16 from 16,384 rows (half the output tile's registers): 0.315 -> 0.294 ms at
   # 32,768 rows, 1.12 -> 1.06 at 135,168, 4.25 -> 4.03 at 540,672, the error against the f32 reference unchanged
-  # (3.8e-3); 3% slower at 4,096 rows, and no faster at 128 channels
-  acc16 = (sm80_wide and m >= 16_384) if acc16 is None else acc16
+  # (3.8e-3); 3% slower at 4,096 rows. At 128 channels (AF2's pair) from 16,384 to 300,000 rows: 264 / 392 / 528
+  # tokens 0.163 -> 0.156, 0.320 -> 0.307, 0.533 -> 0.515 ms (the error 3.6e-3 -> 3.4e-3); level below, 1% slower above
+  acc16 = ((sm80_wide or sm80_128) and m >= 16_384) if acc16 is None else acc16
   num_stages = num_stages or (1 if wide or rocm else 2)
   assert c & (c - 1) == 0 and 16 <= c <= 256 and hdim % 64 == 0, (c, hdim)
   vec = lambda n: pl.BlockSpec((n,), lambda i: (0,))
