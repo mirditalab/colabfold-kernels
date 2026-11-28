@@ -152,6 +152,8 @@ def _ln_gdp_persistent_kernel(x_ref, wp_ref, wg_ref, fold_ref, mask_ref, ol_ref,
 
 # swept on sm_120 at c = 128 (N = 256 and 1024): two programs per SM, 64 columns each; more of either was slower
 _PERSISTENT_WIDTH, _PERSISTENT_PER_SM = 64, 2
+# below this many rows the plain kernel (its LayerNorm inside) over the persistent one (which needs it folded first)
+SMALL_GDP = 16_384
 
 
 def _persistent_supported(k, ci):
@@ -406,7 +408,7 @@ def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5
   # past 128 channels the weights stream by output column
   chunk = None if epilogue_supported(K, ci, ci) else _STREAM[2]
   block_m, num_warps = (_STREAM[0], _STREAM[1]) if chunk else (block_m, 4)
-  small = compute_capability() == 80 and x.size // K < 16_384
+  small = compute_capability() == 80 and x.size // K < SMALL_GDP
   if small and chunk is None and block_m == 64:
     # a small pair on the A100 (under 16,384 rows): the plain kernel, its LayerNorm in the kernel - the persistent one
     # needs the LN folded into its weights first, a launch a call that costs more than it saves there
