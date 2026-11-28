@@ -127,9 +127,12 @@ def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1
   wide, rocm = c > 128, is_rocm()
   sm80_128 = not rocm and compute_capability() == 80 and c == 128 and hdim % 128 == 0 and m <= 300_000
   block_m = block_m or (64 if wide or rocm else 128)
-  chunk = chunk or (64 if wide else 128 if sm80_128 else 32)
-  num_warps = num_warps or (8 if wide or sm80_128 else 4)
-  num_stages = num_stages or (1 if wide or rocm or sm80_128 else 2)
+  # the A100 at 128 channels: 64-column chunks over 4 warps, 1.09x over 128 x 8 at 528 tokens
+  chunk = chunk or (64 if wide or sm80_128 else 32)
+  # and at 256 (AF2's MSA): 4 warps, 1.33x over 8 at 135,168 rows
+  sm80_wide = wide and not rocm and compute_capability() == 80
+  num_warps = num_warps or (8 if wide and not sm80_wide else 4)
+  num_stages = num_stages or (1 if wide or rocm else 2)
   assert c & (c - 1) == 0 and 16 <= c <= 256 and hdim % 64 == 0, (c, hdim)
   vec = lambda n: pl.BlockSpec((n,), lambda i: (0,))
   out = pl.pallas_call(

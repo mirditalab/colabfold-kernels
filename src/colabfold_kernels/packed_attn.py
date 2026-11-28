@@ -21,6 +21,8 @@ from colabfold_kernels.tri_flash import LOG2E, NEG, _chunks, _kernel, _pow2_tile
 from colabfold_kernels.tri_mul import pallas_layer_norm
 
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
+SLOT_LOOP = True
+GEMM_KEEP = True
 
 
 @functools.partial(jax.jit, static_argnames=(
@@ -50,10 +52,14 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   # over 128 x 32 (fewer registers, more warps a scheduler), columns as they were when biased, 128 x 64 when unbiased
   # ROCm, swept for both softmaxes, rows and columns: 128 x 64 and one stage
   block_q = block_q or (128 if rocm else 64 if half and not column else 128)
-  block_k = block_k or (64 if rocm or (half and (not column or not biased)) else _pow2_tile(min(32, D)))
+  # the A100's half rows 256 wide (8 heads of 32, AF2's MSA): 32-key blocks, 1.11x at 512 x 264
+  a100_wide_rows = half and not column and not rocm and H * D >= 256 and compute_capability() == 80
+  block_k = block_k or (32 if a100_wide_rows else 64 if rocm or (half and (not column or not biased))
+                        else _pow2_tile(min(32, D)))
   fp8 = kv is not None
   assert not fp8 or fp8_supported(D, block_k), (D, block_k)
-  num_stages = num_stages or (1 if rocm else 3 if column else 2)
+  # the A100's half rows: 3 stages, 5% at 528 tokens
+  num_stages = num_stages or (1 if rocm else 3 if column or (half and compute_capability() == 80 and s > 128) else 2)
   # CUDA runs the grid's first axis fastest. grid (q_block, head, batch) sweeps every head's q blocks for one batch, so
   # each batch reads the whole bias; group G: (G batches x q_block, head, batch group), a q block's G batches adjacent
   # (one bias tile read for G) and a group's K/V in L2 across its q blocks
@@ -208,7 +214,7 @@ def ln_projection_supported(a, n=None):
 
 
 def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, heads, f8_slots, f8_scales, keep, slab,
-                    bias_dot):
+                    bias_dot, slab_loop=False):
   # refs: w [slots, a, n] if slots, wb [a, heads padded] (bias_dot) or [heads, a] if heads, keep [block_m] if keep, then
   # the outputs in the same order, the e4m3 one last
   refs = list(refs)
@@ -232,7 +238,18 @@ def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, hea
     n = w_ref.shape[2] if slots else 0
     # a slot past 128 columns as several dots on the same normed tile: a whole one would outgrow shared memory
     chunk = min(n, 128)
-    for g in range(slots):
+    loop = slots and not f8_slots and slab_loop
+    if loop:
+      # the slots as a loop, not unrolled: one slot's accumulator live at a time (the unrolled form spills on the A100)
+      def body(g, carry):
+        for c0 in range(0, n, chunk):
+          out = _dot(y, w_ref[g, :, pl.ds(c0, chunk)])
+          plgpu.store(p_ref.at[:, pl.ds(pl.multiple_of(g * n + c0, chunk), chunk)], out.astype(p_ref.dtype),
+                      mask=rows[:, None])
+        return carry
+
+      jax.lax.fori_loop(0, slots, body, 0)
+    for g in range(0 if loop else slots):
       for c0 in range(0, n, chunk):
         out = _dot(y, w_ref[g, :, pl.ds(c0, chunk)])
         if g in f8_slots:
@@ -280,7 +297,9 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
     # the A100 GEMM path below has no row map: the slab's rows gathered first
     x, slab = slab_rows(x, start, slab), None
   m = x.shape[0] if slab is None else slab[0]
-  if (cc == 80 and a == 256 and w is not None and wb is None and not f8_slots and keep is None
+  # keep only promises zeros in row blocks it leaves out entirely, and LN-projected padding rows are as good as zeros to
+  # every caller (they are masked downstream): the GEMM path takes keep too, 2.9x over the kernel at 135,168 x 256
+  if (cc == 80 and a == 256 and w is not None and wb is None and not f8_slots and (keep is None or GEMM_KEEP)
       and block_m is None and num_warps is None and num_stages is None):
     # on an A100 at 256 channels, 32-row blocks stream 512 KB of weights each (2.16 GB at 512x264); writing the
     # normed rows directly in p_dtype (f16 for half_attention) lets cuBLAS run one native GEMM with no conversion pass
@@ -291,7 +310,10 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   # 1.15-2.08x over 64 x 4 up to 128 channels, 32 x 4 1.15x at 256 (where 64 x 4 is 2.4x slower); on sm_120 at 128 channels
   # 64 x 8 is 1.39x over 32 x 8 at 1,024 tokens (1.45 -> 1.04 ms) and 1.37x at 512 (weights re-read from L2 per block)
   if block_m is None or num_warps is None:
-    if cc == 80 and a <= 128:
+    if cc == 80 and a <= 128 and SLOT_LOOP and w is not None and not f8_slots:
+      # the slot loop holds one slot's accumulator: 128 x 4 at the triangle attention's 4 x 128, 1.21x over 128 x 8 unrolled
+      m_, w_ = 128, 4
+    elif cc == 80 and a <= 128:
       m_, w_ = 128, 8
     elif cc == 80:
       m_, w_ = 32, 4
@@ -332,7 +354,7 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   out = pl.pallas_call(
       functools.partial(_ln_proj_kernel, eps=eps, m=m, block_m=block_m, slots=slots, heads=heads,
                         f8_slots=f8_slots, f8_scales=f8_scales, keep=keep is not None, bias_dot=bias_dot,
-                        slab=None if slab is None else slab[1:]),
+                        slab=None if slab is None else slab[1:], slab_loop=SLOT_LOOP and cc == 80 and a <= 128),
       grid=(pl.cdiv(m, block_m),),
       in_specs=in_specs,
       out_specs=out_specs,

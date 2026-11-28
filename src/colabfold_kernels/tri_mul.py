@@ -14,7 +14,7 @@ import jax, jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
-from colabfold_kernels.device import is_rocm, multiprocessor_count, shared_memory_limit
+from colabfold_kernels.device import compute_capability, is_rocm, multiprocessor_count, shared_memory_limit
 from colabfold_kernels.transition import fast, ln_rows, ref_ln, sigmoid, unless_padding
 from colabfold_kernels.tri_flash import e4m3
 
@@ -163,13 +163,15 @@ def _ln_gdp_persistent(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps, blo
   """ln_gated_dual_proj's flat form [M, K] -> left, right [ci, M] with _ln_gdp_persistent_kernel."""
   M = x.shape[0]
   ci = wp.shape[1] // 2
-  groups = 2 * ci // _PERSISTENT_WIDTH
+  # the A100: 128 columns a program, x read once for both of a half's dots' 128 columns, 1.26x at 528 tokens
+  width = 128 if compute_capability() == 80 else _PERSISTENT_WIDTH
+  groups = 2 * ci // width
   streams = max(1, min(pl.cdiv(M, block_m), multiprocessor_count() * _PERSISTENT_PER_SM // groups))
   (wp_s, fp), (wg_s, fg) = _fold(wp, ln_scale, ln_offset, bp, x.dtype), _fold(wg, ln_scale, ln_offset, bg, x.dtype)
   fold = jnp.stack([fp[0], fg[0], fp[1], fg[1]])
   return pl.pallas_call(
       functools.partial(_ln_gdp_persistent_kernel, activation=jax.nn.sigmoid, eps=eps, m=M, block_m=block_m,
-                        width=_PERSISTENT_WIDTH, streams=streams),
+                        width=width, streams=streams),
       grid=(streams, groups),
       out_shape=[jax.ShapeDtypeStruct((ci, M), x.dtype)] * 2,
       compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1), name="ln_gated_dual_proj",
