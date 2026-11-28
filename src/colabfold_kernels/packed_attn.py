@@ -325,6 +325,9 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
     elif cc == 80 and a <= 128 and m < 16_384 and w is None:
       # the bias heads alone (the MSA row attention's pair bias) of a small pair: 32 x 4, 1.21x at 5,184 rows
       m_, w_ = 32, 4
+    elif cc == 80 and a <= 128 and m < 131_072 and w is not None and not f8_slots:
+      # a mid-sized pair (264^2): 64 x 8 with the slot loop, 1.05x over 128 x 4
+      m_, w_ = 64, 8
     elif cc == 80 and a <= 128 and SLOT_LOOP and w is not None and not f8_slots:
       # the slot loop holds one slot's accumulator: 128 x 4 at the triangle attention's 4 x 128, 1.21x over 128 x 8 unrolled
       m_, w_ = 128, 4
@@ -449,7 +452,7 @@ def output_projection(o, w, b, residual=None, keep=None, start=None, *, block_m=
   few_m = cc == 80 and c == 256 and m < 1024
   block_m = block_m or (128 if wide_m else 16 if few_m else 64)
   # a small pair on the A100 (under 16,384 rows): 8 warps and three stages, 1.11x at 5,184 rows
-  small_pair = cc == 80 and c == 128 and m < 16_384
+  small_pair = cc == 80 and c == 128 and m < 131_072  # (264^2: 1.04x)
   num_warps = num_warps or (4 if few_m else 8 if c > 128 or small_pair else 4)
   num_stages = num_stages or (3 if wide_m or small_pair or few_m else 2)
   rows = (pl.BlockSpec((block_m, c), lambda i: (i, 0)) if slab is None

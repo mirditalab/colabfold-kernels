@@ -133,7 +133,8 @@ def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1
   # the A100 below 16,384 rows (a pair under ~128 residues): 64-row blocks fill more of the GPU, the intermediate in
   # 128-column chunks - 1.37x at 5,184 rows, and 1.2-1.35x slower from 69,696 up
   sm80_small = sm80_128 and m < 16_384
-  block_m = block_m or (64 if wide or rocm or sm80_small else 128)
+  sm80_mid = sm80_128 and m < 131_072  # (264^2: 64-row blocks, 1.05x)
+  block_m = block_m or (64 if wide or rocm or sm80_small or sm80_mid else 128)
   chunk = chunk or (128 if sm80_small else None)
   # the A100 at 128 channels: 64-column chunks over 4 warps, 1.09x over 128 x 8 at 528 tokens
   chunk = chunk or (64 if wide or sm80_128 else 32)
