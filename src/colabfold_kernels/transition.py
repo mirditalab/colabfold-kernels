@@ -90,8 +90,10 @@ def ref_ln(xf, scale, offset, eps):
 
 
 def _kernel(x_ref, s_ref, o_ref_ln, w1_ref, b1_ref, w2_ref, b2_ref, *refs, eps, m, block_m, chunk, add_input, acc16=False,
-            keep=False, next_ln=False):
+            keep=False, next_ln=False, reload=False):
   # next_ln: a LayerNorm's scale and offset follow, and a second output takes LN(the output) from the rows in registers
+  # reload (with add_input, whose output is x's buffer): the residual is read again from that buffer at the end, where
+  # the f32 rows held through the loop are block_m * C / threads registers a thread (128 at the widths that take it)
   refs = list(refs)
   keep_ref = refs.pop(0) if keep else None
   ns_ref, no_ref = (refs.pop(0), refs.pop(0)) if next_ln else (None, None)
@@ -116,7 +118,10 @@ def _kernel(x_ref, s_ref, o_ref_ln, w1_ref, b1_ref, w2_ref, b2_ref, *refs, eps, 
     acc = jnp.zeros((block_m, w2_ref.shape[1]), jnp.float16 if acc16 else jnp.float32)
     acc = jax.lax.fori_loop(0, w1_ref.shape[1] // chunk, body, acc).astype(jnp.float32)
     out = acc + b2_ref[...][None, :].astype(jnp.float32)
-    if add_input:
+    if add_input and reload:
+      # (through o_ref, the same memory: a second load of x_ref is merged with the first, and the rows stay held)
+      out = out + plgpu.load(o_ref, mask=rows[:, None], other=0.0).astype(jnp.float32)
+    elif add_input:
       out = out + x
     rounded = out.astype(o_ref.dtype)
     plgpu.store(o_ref, rounded, mask=rows[:, None])
@@ -227,7 +232,11 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
   rows = pl.BlockSpec((block_m, c), lambda i: (i, 0))
   out = pl.pallas_call(
       functools.partial(_kernel, eps=eps, m=m, block_m=block_m, chunk=chunk, add_input=add_input, acc16=acc16,
-                        keep=keep is not None, next_ln=emit),
+                        keep=keep is not None, next_ln=emit,
+                        # the A100 where a block's rows are 16,384 elements (AF2's MSA, and its pair from 131,072 rows):
+                        # 135,168 x 256 1.054 -> 1.024 ms, 278,784 x 128 0.530 -> 0.507; slower with half the rows
+                        # (69,696 x 128: 0.160 -> 0.168)
+                        reload=add_input and not rocm and compute_capability() == 80 and block_m * c >= 16_384),
       grid=(pl.cdiv(m, block_m),),
       in_specs=[rows, vec(c), vec(c),
                 pl.BlockSpec((c, hdim), lambda i: (0, 0)), vec(hdim),
