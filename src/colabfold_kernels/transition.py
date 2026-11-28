@@ -89,7 +89,7 @@ def ref_ln(xf, scale, offset, eps):
   return (xf - mean) * jax.lax.rsqrt(var + eps) * scale + offset
 
 
-def _kernel(x_ref, s_ref, o_ref_ln, w1_ref, b1_ref, w2_ref, b2_ref, *refs, eps, m, block_m, chunk, add_input):
+def _kernel(x_ref, s_ref, o_ref_ln, w1_ref, b1_ref, w2_ref, b2_ref, *refs, eps, m, block_m, chunk, add_input, acc16=False):
   keep_ref, o_ref = refs if len(refs) == 2 else (None,) + refs
   rows = (pl.program_id(0) * block_m + jnp.arange(block_m)) < m
 
@@ -101,11 +101,14 @@ def _kernel(x_ref, s_ref, o_ref_ln, w1_ref, b1_ref, w2_ref, b2_ref, *refs, eps, 
     def body(k, acc):
       ks = pl.ds(pl.multiple_of(k * chunk, chunk), chunk)
       h = _dot(y, w1_ref[:, ks]) + b1_ref[ks][None, :].astype(jnp.float32)
+      if acc16:
+        return acc + jnp.dot(jnp.maximum(h, 0.0).astype(jnp.float16), w2_ref[ks, :].astype(jnp.float16),
+                             preferred_element_type=jnp.float16)
       h = jnp.maximum(h, 0.0).astype(w2_ref.dtype)
       return acc + _dot(h, w2_ref[ks, :])
 
-    acc = jnp.zeros((block_m, w2_ref.shape[1]), jnp.float32)
-    acc = jax.lax.fori_loop(0, w1_ref.shape[1] // chunk, body, acc)
+    acc = jnp.zeros((block_m, w2_ref.shape[1]), jnp.float16 if acc16 else jnp.float32)
+    acc = jax.lax.fori_loop(0, w1_ref.shape[1] // chunk, body, acc).astype(jnp.float32)
     out = acc + b2_ref[...][None, :].astype(jnp.float32)
     if add_input:
       out = out + x
@@ -124,9 +127,9 @@ def supported(c, hdim):
 
 
 @functools.partial(jax.jit, static_argnames=("eps", "add_input", "block_m", "chunk", "num_warps",
-                                             "num_stages"))
+                                             "num_stages", "acc16"))
 def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1e-5, add_input=False, block_m=None,
-                     chunk=None, num_warps=None, num_stages=None):
+                     chunk=None, num_warps=None, num_stages=None, acc16=None):
   """x [..., C]; ln_scale/ln_offset [C]; w1 [C, H]; b1 [H]; w2 [H, C]; b2 [C]. Returns x's shape.
 
   add_input returns x + transition(x), the residual update, from the tile already loaded.
@@ -162,11 +165,15 @@ def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1
   # and at 256 (AF2's MSA): 4 warps, 1.33x over 8 at 135,168 rows
   sm80_wide = wide and not rocm and compute_capability() == 80
   num_warps = num_warps or (8 if wide and not sm80_wide else 4)
+  # and its second dot accumulated in f16 from 16,384 rows (half the output tile's registers): 0.315 -> 0.294 ms at
+  # 32,768 rows, 1.12 -> 1.06 at 135,168, 4.25 -> 4.03 at 540,672, the error against the f32 reference unchanged
+  # (3.8e-3); 3% slower at 4,096 rows, and no faster at 128 channels
+  acc16 = (sm80_wide and m >= 16_384) if acc16 is None else acc16
   num_stages = num_stages or (1 if wide or rocm else 2)
   assert c & (c - 1) == 0 and 16 <= c <= 256 and hdim % 64 == 0, (c, hdim)
   vec = lambda n: pl.BlockSpec((n,), lambda i: (0,))
   out = pl.pallas_call(
-      functools.partial(_kernel, eps=eps, m=m, block_m=block_m, chunk=chunk, add_input=add_input),
+      functools.partial(_kernel, eps=eps, m=m, block_m=block_m, chunk=chunk, add_input=add_input, acc16=acc16),
       grid=(pl.cdiv(m, block_m),),
       in_specs=[pl.BlockSpec((block_m, c), lambda i: (i, 0)), vec(c), vec(c),
                 pl.BlockSpec((c, hdim), lambda i: (0, 0)), vec(hdim),
