@@ -41,7 +41,7 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   once the bias outgrows half the L2, else none.
   trim: skip what padding costs (see trim_limits): a row's key blocks past its last unmasked key, and every query past
   the last token any row lets through; those queries and rows with no unmasked key give zeros."""
-  kmask, lead = split_kmask(kmask)
+  kmask, lead, limits = split_kmask(kmask)
   X, Y, G, H, D = p.shape
   rocm = is_rocm()
   half = (p.dtype == jnp.float16 and kv is None) if half is None else half
@@ -144,9 +144,11 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   in_specs.append(pl.BlockSpec((1,), at(lambda i, h, j: (j,))))
   args.append((key_lead(kmask) if lead is None else lead).astype(jnp.int32))
   if trim:
-    ends, lim = trim_limits(kmask, block_k)
+    # each batch's keys up to its last unmasked one (the kernel takes the blocks) and the queries' limit: made once
+    # where the mask is when the kmask carries them (key_limits), else two reductions here
+    last, lim = trim_limits(kmask, 1) if limits is None else limits
     in_specs += [pl.BlockSpec((1,), at(lambda i, h, j: (j,))), pl.BlockSpec((1,), lambda *_: (0,))]
-    args += [ends, lim]
+    args += [last.astype(jnp.int32), lim.astype(jnp.int32)]
   if gated:
     in_specs += [q_spec(gs), pl.BlockSpec((None, dk), at(lambda i, h, j: (h, 0)))]
     args += [p, gate_bias]
@@ -176,9 +178,19 @@ def key_lead(kmask):
   return jnp.where(kmask.all(axis=1), s, jnp.argmin(kmask, axis=1)).astype(jnp.int32)
 
 
+def key_limits(kmask):
+  """(last [batch] int32, lim [1] int32): each batch's keys up to its last unmasked one and the position past which no
+  batch has one - what packed_attention's trim reads (trim_limits a key at a time). Made once where the mask is (a
+  (kmask, key_lead(kmask), key_limits(kmask)) triple), they are no reductions a call."""
+  return trim_limits(kmask, 1)
+
+
 def split_kmask(kmask):
-  """(kmask, lead or None) from a key mask or a (kmask, key_lead) pair."""
-  return tuple(kmask) if isinstance(kmask, (tuple, list)) else (kmask, None)
+  """(kmask, lead or None, limits or None) from a key mask, a (kmask, key_lead) pair or a (kmask, key_lead,
+  key_limits) triple."""
+  if not isinstance(kmask, (tuple, list)):
+    return kmask, None, None
+  return tuple(kmask) if len(kmask) == 3 else (*kmask, None)
 
 
 def trim_limits(kmask, block_k):

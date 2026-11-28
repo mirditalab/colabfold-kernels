@@ -424,8 +424,9 @@ def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5
     left, right = _ln_gdp_tiled(x.reshape(-1, K), ln_scale, ln_offset, wp, bp, wg, bg, mask.reshape(-1), eps=eps)
     return left.reshape(ci, *x.shape[:-1]), right.reshape(ci, *x.shape[:-1])
   dtype = jnp.float8_e4m3fn if fp8 else x.dtype
-  halves = [t for w, b in ((wp, bp), (wg, bg)) for t in (w[:, :ci], b[:ci])]
-  halves += [t for w, b in ((wp, bp), (wg, bg)) for t in (w[:, ci:], b[ci:])]
+  # the weights and biases whole, twice: the left half's block of each, then the right's (no slice of them made)
+  halves = [wp, bp, wg, bg] * 2
+  right = lambda spec: pl.BlockSpec(spec.block_shape, lambda *g: (*spec.index_map(*g)[:-1], 1))
   m_out = None
   if x.ndim == 3 and transpose:
     # grid (a block, b): each block is block_m rows of column b of the pair, stored at (b, a); b innermost, so
@@ -463,7 +464,7 @@ def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5
       functools.partial(_ln_gdp_kernel, activation=activation, eps=eps, m=m, block_m=block_m,
                         row_axis=row_axis, m_out=m_out, fp8=fp8, chunk=chunk),
       grid=grid,
-      in_specs=[xspec, vec(K), vec(K)] + [wspec, vec(ci)] * 4 + [mspec],
+      in_specs=[xspec, vec(K), vec(K)] + [wspec, vec(ci)] * 2 + [right(wspec), right(vec(ci))] * 2 + [mspec],
       out_specs=[out, out],
       out_shape=out_shape,
       # swept on the L40S: 15% faster than 128 rows x 8 warps
