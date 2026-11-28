@@ -125,6 +125,10 @@ def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1
   m = xf.shape[0]
   # swept on sm_120 and gfx1151: the fp32 [block_m, C] accumulator lives in registers
   wide, rocm = c > 128, is_rocm()
+  if not rocm and compute_capability() == 80 and m * c <= SMALL_XLA and block_m is None:
+    # a few row blocks stream the whole weights through one or two SMs: on the A100 cuBLAS's split GEMMs are 5-12x
+    # faster below ~half a million elements (AF2's single-sequence MSA, small pairs). Same roundings as the kernel.
+    return _xla_transition(xf, ln_scale, ln_offset, w1, b1, w2, b2, keep, eps=eps, add_input=add_input).reshape(x.shape)
   sm80_128 = not rocm and compute_capability() == 80 and c == 128 and hdim % 128 == 0 and m <= 300_000
   block_m = block_m or (64 if wide or rocm else 128)
   # the A100 at 128 channels: 64-column chunks over 4 warps, 1.09x over 128 x 8 at 528 tokens
@@ -149,6 +153,18 @@ def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1
       name="fused_transition",
   )(xf, ln_scale, ln_offset, w1, b1, w2, b2, *([] if keep is None else [keep.reshape(m)]))
   return out.reshape(x.shape)
+
+
+SMALL_XLA = 1 << 19
+
+
+def _xla_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep, *, eps, add_input):
+  xf = x.astype(jnp.float32)
+  y = ref_ln(xf, ln_scale, ln_offset, eps).astype(w1.dtype)
+  h = jax.nn.relu(jnp.dot(y, w1, preferred_element_type=jnp.float32) + b1.astype(jnp.float32)).astype(w2.dtype)
+  # keep: the kernel computes a live block's rows whatever keep says, and padding rows only feed masked work
+  out = jnp.dot(h, w2, preferred_element_type=jnp.float32) + b2.astype(jnp.float32)
+  return (out + xf if add_input else out).astype(x.dtype)
 
 
 def ref_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1e-5, add_input=False):

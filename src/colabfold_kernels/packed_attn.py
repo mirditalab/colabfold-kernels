@@ -19,16 +19,20 @@ from colabfold_kernels.device import compute_capability, is_rocm, l2_cache_size
 from colabfold_kernels.transition import ln_rows, ref_ln, unless_padding
 from colabfold_kernels.tri_flash import LOG2E, NEG, _chunks, _kernel, _pow2_tile, e4m3, fp8_supported
 from colabfold_kernels.tri_mul import pallas_layer_norm
+from colabfold_kernels import cuda_attn
 
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
 SLOT_LOOP = True
+CUDA_ATTENTION = True
 GEMM_KEEP = True
 
 
 @functools.partial(jax.jit, static_argnames=(
-    "sm_scale", "column", "block_q", "block_k", "num_warps", "num_stages", "half", "out_dtype", "group", "trim"))
+    "sm_scale", "column", "block_q", "block_k", "num_warps", "num_stages", "half", "out_dtype", "group", "trim",
+    "cuda"))
 def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, column=False, block_q=None,
-                     block_k=None, num_warps=4, num_stages=None, half=None, out_dtype=None, group=None, trim=False):
+                     block_k=None, num_warps=4, num_stages=None, half=None, out_dtype=None, group=None, trim=False,
+                     cuda=True):
   """p [X, Y, G, H, D] (G = 3, or 4 with a gate); bias [H, Sq, Sk] or None; kmask [batch, Sk] bool;
   gate_bias [H, D] when G == 4. Rows: batch X, sequence Y; column: batch Y, sequence X.
   kv [X, Y, 2, H, D], the k and v slots in e4m3, leaves p with q and the gate: both dots then run e4m3.
@@ -44,6 +48,11 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   G += 0 if kv is None else 2
   gated = G == 4
   assert G in (3, 4) and (gate_bias is not None) == gated
+  if (cuda and CUDA_ATTENTION and gated and not rocm and cuda_attn.supported(p, kv, half, kv is not None, column)
+      and cuda_attn.available()):
+    # the hand-scheduled kernel: ~1.25x the Triton one on the A100 (cuda_attn)
+    return cuda_attn.attention(p, bias, kmask, gate_bias, sm_scale=sm_scale, column=column,
+                               out_dtype=out_dtype or p.dtype, trim=trim)
   nb, s = (Y, X) if column else (X, Y)
   chunks = _chunks(D)
   dk = chunks[-1][0] + chunks[-1][1]
