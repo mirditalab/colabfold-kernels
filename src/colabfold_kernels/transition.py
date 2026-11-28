@@ -12,6 +12,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
+from colabfold_kernels import cuda_ops
 from colabfold_kernels.device import compute_capability, is_rocm
 
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
@@ -125,6 +126,13 @@ def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1
   m = xf.shape[0]
   # swept on sm_120 and gfx1151: the fp32 [block_m, C] accumulator lives in registers
   wide, rocm = c > 128, is_rocm()
+  if (not rocm and add_input and block_m is None and compute_capability() == 80
+      and cuda_ops.msa_transition_supported(c, hdim, m, (x.dtype, w1.dtype, b1.dtype, w2.dtype, b2.dtype))
+      and cuda_ops.available("msa_transition", cuda_ops.MSA_TRANSITION)):
+    # AF2's MSA transition on the A100: cuBLASLt's GEMMs with the bias, ReLU and residual in their epilogues, 1.15x the
+    # fused kernel (whose 16 x 256 output a warp reads each weight fragment for one MMA). keep: every row is computed,
+    # as the kernel computes a live block's
+    return cuda_ops.msa_transition(xf, ln_scale, ln_offset, w1, b1, w2, b2, eps=eps).reshape(x.shape)
   if not rocm and compute_capability() == 80 and m * c <= SMALL_XLA and block_m is None:
     # a few row blocks stream the whole weights through one or two SMs: on the A100 cuBLAS's split GEMMs are 5-12x
     # faster below ~half a million elements (AF2's single-sequence MSA, small pairs). Same roundings as the kernel.
