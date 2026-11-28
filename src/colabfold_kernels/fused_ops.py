@@ -134,6 +134,7 @@ def _mosaic_or_triton(p, bias, kmask, gate_bias=None, p8=None, *, sm_scale, colu
   # reads; e4m3 slots fp8_attention_slots chose for Mosaic GPU stay there, on a zero bias
   s = p.shape[0 if column else 1]
   if (bias is not None or p8 is not None) and _mosaic_runs(p.shape[-1], p.dtype, s):
+    kmask = pa.split_kmask(kmask)[0]
     if bias is None:
       import jax.numpy as jnp
       bias = jnp.zeros((p.shape[3], s, s), p.dtype)

@@ -60,13 +60,20 @@ def _limit(kmask):
   return (s - jnp.argmax(kmask.any(axis=0)[::-1])).astype(jnp.int32).reshape(1) * kmask.any().astype(jnp.int32)
 
 
-def attention(p, bias, kmask, gate_bias, *, sm_scale, column, out_dtype, trim=False):
+def attention(p, bias, kmask, gate_bias, *, sm_scale, column, out_dtype, trim=False, bias_log2=False):
   """p [X, Y, 4, H, 32] f16; bias [H, S, S] or None; kmask [batches, S] bool; gate_bias [H, 32].
-  trim (packed_attention's): a batch with no key and every query past the longest batch's keys give zeros."""
+  trim (packed_attention's): a batch with no key and every query past the longest batch's keys give zeros.
+  bias_log2: the bias is already the kernel's own, f16 scaled by log2(e) with rows a multiple of 8 (cuda_ops.tri_attn_in)."""
+  from colabfold_kernels.packed_attn import split_kmask
+  kmask = split_kmask(kmask)[0]
   X, Y, _, H, D = p.shape
   s = X if column else Y
   if bias is None:
     b = jnp.zeros((0,), jnp.float16)
+  elif bias_log2:
+    if bias.dtype != jnp.float16 or bias.shape[2] % 8:
+      raise ValueError(f"bias_log2 wants an f16 bias with rows a multiple of 8, got {bias.dtype} {bias.shape}")
+    b = bias
   elif s < SMALL_N and bias.dtype == jnp.bfloat16:
     # as given: the kernel takes it into the log2 domain itself (its conversion here would be a launch of its own,
     # which is what a small call costs); rows of 8 for its 16-byte copies, which ColabFold's lengths already are
