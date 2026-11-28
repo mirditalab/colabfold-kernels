@@ -406,7 +406,13 @@ def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5
   # past 128 channels the weights stream by output column
   chunk = None if epilogue_supported(K, ci, ci) else _STREAM[2]
   block_m, num_warps = (_STREAM[0], _STREAM[1]) if chunk else (block_m, 4)
-  if chunk is None and not fp8 and (x.ndim == 2 or not transpose and pad == 1) and _persistent_supported(K, ci):
+  small = compute_capability() == 80 and x.size // K < 16_384
+  if small and chunk is None and block_m == 64:
+    # a small pair on the A100 (under 16,384 rows): the plain kernel, its LayerNorm in the kernel - the persistent one
+    # needs the LN folded into its weights first, a launch a call that costs more than it saves there
+    block_m = 32
+  if (chunk is None and not fp8 and (x.ndim == 2 or not transpose and pad == 1) and _persistent_supported(K, ci)
+      and not small):
     left, right = _ln_gdp_persistent(x.reshape(-1, K), ln_scale, ln_offset, wp, bp, wg, bg, mask.reshape(-1), eps=eps,
                                      block_m=block_m)
     return left.reshape(ci, *x.shape[:-1]), right.reshape(ci, *x.shape[:-1])
