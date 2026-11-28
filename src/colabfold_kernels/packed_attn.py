@@ -19,7 +19,7 @@ from colabfold_kernels.device import compute_capability, is_rocm, l2_cache_size
 from colabfold_kernels.transition import ln_rows, ref_ln, unless_padding
 from colabfold_kernels.tri_flash import LOG2E, NEG, _chunks, _kernel, _pow2_tile, e4m3, fp8_supported
 from colabfold_kernels.tri_mul import pallas_layer_norm
-from colabfold_kernels import cuda_attn
+from colabfold_kernels import cuda_attn, regcap
 
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
 SLOT_LOOP = True
@@ -29,10 +29,10 @@ GEMM_KEEP = True
 
 @functools.partial(jax.jit, static_argnames=(
     "sm_scale", "column", "block_q", "block_k", "num_warps", "num_stages", "half", "out_dtype", "group", "trim",
-    "cuda", "acc16", "max32"))
+    "cuda", "acc16", "max32", "maxnreg"))
 def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, column=False, block_q=None,
-                     block_k=None, num_warps=4, num_stages=None, half=None, out_dtype=None, group=None, trim=False,
-                     cuda=True, acc16=None, max32=None):
+                     block_k=None, num_warps=None, num_stages=None, half=None, out_dtype=None, group=None, trim=False,
+                     cuda=True, acc16=None, max32=None, maxnreg=None):
   """p [X, Y, G, H, D] (G = 3, or 4 with a gate); bias [H, Sq, Sk] or None; kmask [batch, Sk] bool;
   gate_bias [H, D] when G == 4. Rows: batch X, sequence Y; column: batch Y, sequence X.
   kv [X, Y, 2, H, D], the k and v slots in e4m3, leaves p with q and the gate: both dots then run e4m3.
@@ -58,6 +58,21 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   chunks = _chunks(D)
   dk = chunks[-1][0] + chunks[-1][1]
   biased = bias is not None
+  # the A100's triangle attention (4 heads of 32, f16, biased): Triton's own register choice for a two-tile-a-warp form
+  # (64 queries on 2 warps) halves the warps an SM holds; capped at 112 (regcap) it is the faster form for rows up to
+  # ~768 tokens and columns below 192, and the columns' 128-query form capped at 96 from there. Against the uncapped
+  # forms: rows 0.068 -> 0.063 ms (136), 0.198 -> 0.180 (264), 0.896 -> 0.836 (528); columns 0.073 -> 0.059,
+  # 0.218 -> 0.196, 0.995 -> 0.917, 6.41 -> 6.12 (1,048). (Rows at 1,048: 5.88 uncapped, 5.94 capped.) The CUDA kernel
+  # (cuda_attn) at 136 / 200 / 264 / 528 tokens: 0.061 / 0.120 / 0.166 / 0.742 against these 0.062 / 0.110 / 0.179 / 0.84.
+  if (half and biased and gate_bias is not None and kv is None and not rocm and H * D == 128 and D == 32
+      and block_q is None and block_k is None and num_warps is None and maxnreg is None
+      and compute_capability() == 80):
+    if (s < 192) if column else (s <= 768):
+      # (32 queries below 128 tokens: 72 tokens 0.034 -> 0.030 ms, the CUDA kernel's 0.029)
+      block_q, block_k, num_warps, maxnreg = 32 if s < 128 else 64, 32, 2, 112
+    elif column:
+      maxnreg = 96
+  num_warps = num_warps or 4
   # swept on sm_120 at the triangle and MSA shapes: 12-17% over block_q=64; half on the A100: rows 64 x 64, 1.2-1.4x
   # over 128 x 32 (fewer registers, more warps a scheduler), columns as they were when biased, 128 x 64 when unbiased
   # ROCm, swept for both softmaxes, rows and columns: 128 x 64 and one stage
@@ -138,6 +153,7 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
       out_shape=jax.ShapeDtypeStruct((X, Y, H, D), out_dtype or p.dtype),
       compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=num_stages),
       name="packed_attention",
+      metadata=regcap.metadata(maxnreg),
   )(*args)
 
 
