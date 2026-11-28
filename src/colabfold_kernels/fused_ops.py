@@ -366,6 +366,18 @@ def output_projection(global_config, dtype, num_input, num_output):
   return differentiable_via(pa.output_projection, pa.ref_output_projection, nondiff=('slab',))
 
 
+def output_projection_ln(global_config, dtype, num_input, num_output):
+  """-> f(o, w, b, residual, ln_scale, ln_offset, keep=None, *, eps, ln_dtype) -> (out, LN(out)) or None: the output
+  projection emitting the next module's LayerNorm (Pallas on CUDA, from sm_80)."""
+  if not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None:
+    return None
+  from colabfold_kernels.grads import differentiable_via
+  from colabfold_kernels import packed_attn as pa
+  if not pa.output_projection_supported(num_input, num_output):
+    return None
+  return differentiable_via(pa.output_projection_ln, pa.ref_output_projection_ln, nondiff=('eps', 'ln_dtype'))
+
+
 def opm_update(global_config, dtype, num_inner, num_output):
   """-> f(lhs, t, bias, norm, residual=None, *, eps) or None: the shallow outer product mean's whole pair update."""
   cc = _legacy_half(global_config, dtype)

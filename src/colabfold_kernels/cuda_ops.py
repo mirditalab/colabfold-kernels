@@ -31,13 +31,15 @@ def msa_transition_supported(c, hdim, m, dtypes):
   return c == 256 and hdim == 1024 and m >= 16_384 and all(d == jnp.bfloat16 for d in dtypes)
 
 
-def msa_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, *, eps):
+def msa_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, y=None, *, eps):
   """x + ReLU(LN(x) w1 + b1) w2 + b2 for bf16 x [M, 256], in place: a LayerNorm and two cuBLASLt GEMMs, the bias and
-  ReLU in the first's epilogue, the bias and the residual in the second's."""
+  ReLU in the first's epilogue, the bias and the residual in the second's. y: LN(x) already made (bf16), the LayerNorm
+  then skipped."""
   m = x.shape[0]
+  y = jnp.zeros((0,), jnp.bfloat16) if y is None else y.reshape(m, 256).astype(jnp.bfloat16)
   return jax.ffi.ffi_call(MSA_TRANSITION, (jax.ShapeDtypeStruct(x.shape, x.dtype),
                                            jax.ShapeDtypeStruct((m, 256), jnp.bfloat16),
                                            jax.ShapeDtypeStruct((m, 1024), jnp.bfloat16),
                                            jax.ShapeDtypeStruct((_WORKSPACE,), jnp.uint8)),
                           input_output_aliases={0: 0}, vmap_method="sequential")(
-      x, ln_scale.astype(jnp.float32), ln_offset.astype(jnp.float32), w1, b1, w2, b2, eps=np.float32(eps))[0]
+      x, y, ln_scale.astype(jnp.float32), ln_offset.astype(jnp.float32), w1, b1, w2, b2, eps=np.float32(eps))[0]
