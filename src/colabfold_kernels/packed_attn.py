@@ -72,6 +72,18 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
       block_q, block_k, num_warps, maxnreg = 32 if s < 128 else 64, 32, 2, 112
     elif column:
       maxnreg = 96
+  # AF2's MSA attention on the A100 (8 heads of 32, f16), capped the same way: rows (biased) 64 queries on 2 warps at 128
+  # from 64 MSA rows - 512 rows x 136 / 264 / 528 tokens 0.300 -> 0.268, 0.632 -> 0.575, 1.769 -> 1.602 ms (the CUDA
+  # kernel at 264: 0.520), and slower below 32 rows; columns (unbiased) 128 queries x 32 keys at 96 for 256..768 MSA
+  # rows - 256 / 384 / 512 rows at 264 tokens 0.226 -> 0.213, 0.389 -> 0.375, 0.621 -> 0.585 (the CUDA kernel: 0.598),
+  # 3% slower at 128 rows and level at 1,024
+  elif (half and gate_bias is not None and kv is None and not rocm and H * D == 256 and D == 32
+        and block_q is None and block_k is None and num_warps is None and maxnreg is None
+        and compute_capability() == 80):
+    if biased and not column and nb >= 64:
+      block_q, block_k, num_warps, maxnreg = 64, 32, 2, 128
+    elif not biased and column and 256 <= s <= 768:
+      block_q, block_k, num_warps, maxnreg = 128, 32, 4, 96
   num_warps = num_warps or 4
   # swept on sm_120 at the triangle and MSA shapes: 12-17% over block_q=64; half on the A100: rows 64 x 64, 1.2-1.4x
   # over 128 x 32 (fewer registers, more warps a scheduler), columns as they were when biased, 128 x 64 when unbiased
