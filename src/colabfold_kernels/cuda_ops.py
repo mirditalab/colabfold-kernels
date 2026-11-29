@@ -58,7 +58,13 @@ def msa_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, y=None, *, eps):
 # below this length the Pallas kernels: the input kernel's 128-row blocks leave most of the A100 idle (72 residues: 41
 # blocks on 108 SMs) and a call's weight tiling costs more than the kernels save (72: 70 against 63 us a call; 96: 68
 # against 73)
-TRIMUL_MIN_N = 96
+# - and since the Pallas kernels' later tuning they are the faster pair to 512 (264 tokens: 167 us against these kernels'
+# 184; level by 528)
+TRIMUL_MIN_N = 512
+# the triangle attention's projection, and with it CckAttention for the triangle: from 768 tokens. Below, the Pallas
+# attention on ln_projection's seq_minor layout is the faster pair (folds at 261 / 522 residues: 276 against 284 ms,
+# 1052 against 1064); at 1,048 tokens CckAttention is 5.01 ms a call against 5.20
+TRI_ATTN_MIN_N = 768
 
 
 def trimul_supported(cz, ci, n, dtype):
@@ -99,7 +105,7 @@ def trimul_out(prod, t2, x, ln_scale, ln_offset, wo, bo, *, eps, add_input):
 
 def tri_attn_in_supported(a, heads, key_dim, n, dtype):
   """The triangle attention's projection: 128 channels, 32-wide heads (up to 16), a bf16 pair a multiple of 8 long."""
-  return (a == 128 and key_dim == 32 and heads * key_dim == 128 and n % 8 == 0 and n >= TRIMUL_MIN_N
+  return (a == 128 and key_dim == 32 and heads * key_dim == 128 and n % 8 == 0 and n >= TRI_ATTN_MIN_N
           and dtype == jnp.bfloat16)
 
 
