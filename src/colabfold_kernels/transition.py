@@ -216,7 +216,7 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
   # (264^2: 64-row blocks, 1.05x) - without keep. With it (the model's call: a block's branch on its rows) 128-row
   # blocks and an f32 accumulator are the faster form from 16,384 rows: 136 / 200 / 264 / 392 / 528 tokens
   # 0.064 -> 0.054, 0.093 -> 0.081, 0.150 -> 0.122, 0.290 -> 0.269, 0.476 -> 0.452 ms, level at 784
-  kept = sm80_128 and keep is not None and m >= 16_384
+  kept = sm80_128 and m >= 16_384  # (and without keep now the accumulator is f32 either way)
   sm80_mid = sm80_128 and m < 131_072 and not kept
   block_m = block_m or (64 if wide or rocm or sm80_small or sm80_mid else 128)
   chunk = chunk or (128 if sm80_small else None)
