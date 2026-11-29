@@ -301,10 +301,27 @@ def projection_supported(*widths):
 
 def slab_index(start, slab):
   """The rows of a whole [M, ...] array a slab (m, seg, stride) maps its m rows to: start + (r // seg) * stride + r % seg,
-  start an int32 [1]. A slab of whole pair rows is one segment; a slab of columns one segment a row, strided by it."""
+  start an int32 [1]. A slab of whole pair rows is one segment; a slab of columns one segment a row, strided by it.
+  seg 'T' (transposed_slab): row r of a square [stride, stride] of rows maps to its transpose's, start unused."""
   m, seg, stride = slab
   r = jnp.arange(m)
+  if seg == 'T':
+    return (r % stride) * stride + r // stride
   return start.reshape(-1)[0] + (r // seg) * stride + r % seg
+
+
+def transposed_slab(n):
+  """The slab that reads (ln_projection) or updates (output_projection) a square pair [n * n, ...] transposed: row
+  i * n + j is the pair's j * n + i. Column attention over the pair is then row attention over what ln_projection
+  wrote, its keys contiguous - on the A100 5% of the attention (528 tokens: 0.817 -> 0.770 ms) for 0.011 ms in the two
+  projections; start is unused (zeros)."""
+  return (n * n, 'T', n)
+
+
+def transposed_columns():
+  """Whether column attention over a square pair is faster as row attention over transposed_slab's projection (the
+  A100; elsewhere unmeasured)."""
+  return compute_capability() == 80 and not is_rocm()
 
 
 def slab_rows(x, start, slab):
@@ -316,6 +333,8 @@ def _slab_index(start_ref, slab, block_m):
   """In a kernel: slab_index for this program's block of rows; slab is (seg, stride)."""
   seg, stride = slab
   r = pl.program_id(0) * block_m + jnp.arange(block_m)
+  if seg == 'T':  # the transpose of a square [stride, stride] of rows
+    return (r % stride) * stride + r // stride
   return start_ref[0] + (r // seg) * stride + r % seg
 
 

@@ -410,6 +410,15 @@ def attention_bias_stride(global_config, dtype, s):
   return pa.bias_stride(s)
 
 
+def transposed_columns(global_config, dtype, n):
+  """-> the slab (packed_attn.transposed_slab) with which ln_projection and output_projection make column attention
+  over a square [n, n] pair row attention over a transposed projection, or None where that is not the faster form."""
+  if not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None or not half_attention(global_config):
+    return None
+  from colabfold_kernels import packed_attn as pa
+  return pa.transposed_slab(n) if pa.transposed_columns() else None
+
+
 def output_projection(global_config, dtype, num_input, num_output):
   """-> f(o, w, b, residual=None) or None: the attention output projection with its residual update."""
   cc = _legacy_half(global_config, dtype)

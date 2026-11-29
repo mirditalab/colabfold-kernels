@@ -35,5 +35,20 @@ for col in (False, True):
     print(f"{'ok ' if ok else 'BAD'} {'column' if col else 'row'} slab {s}: projection {errs[0]:.2e} "
           f"output {errs[1]:.2e} untouched {errs[2]:.2e}")
 
+# transposed_slab: the projection of the pair's transpose and the update of it, the kernels' rows the gathered forms'
+for nt in (72, 137):
+  xt = jax.random.normal(ks[0], (nt * nt, a), jnp.bfloat16)
+  slab, st = pa.transposed_slab(nt), jnp.zeros((1,), jnp.int32)
+  i = pa.slab_index(st, slab)
+  wb = 0.09 * jax.random.normal(ks[2], (a, 4), jnp.bfloat16)
+  p, bh = pa.ln_projection(xt, sc, of, w, wb, None, st, slab=slab)
+  p0, bh0 = pa.ln_projection(xt[i], sc, of, w, wb)
+  r = pa.output_projection(p[:, :n], wo, bo, xt, None, st, slab=slab)
+  r0 = xt.at[i].set(pa.output_projection(p[:, :n], wo, bo, xt[i]))
+  errs = (float(np.abs(f(p) - f(p0)).max()), float(np.abs(f(bh) - f(bh0)).max()), float(np.abs(f(r) - f(r0)).max()))
+  ok = max(errs) == 0 and bool(jnp.all(i.reshape(nt, nt) == jnp.arange(nt * nt).reshape(nt, nt).T))
+  bad += not ok
+  print(f"{'ok ' if ok else 'BAD'} transposed slab n={nt}: projection {errs[0]:.2e} bias {errs[1]:.2e} output {errs[2]:.2e}")
+
 print("FAILED" if bad else "all ok")
 sys.exit(bool(bad))
