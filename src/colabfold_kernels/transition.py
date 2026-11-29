@@ -254,7 +254,109 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
   return (out[0].reshape(x.shape), out[1].reshape(x.shape)) if emit else out.reshape(x.shape)
 
 
+def split_supported(c, hdim, m, dtypes):
+  """Whether split_transition is the form to run: AF2's MSA transition on the A100 where CckMsaTransition is not there
+  to take it, from SPLIT_ROWS rows. The caller then has LN(x) made by the module before (output_projection_ln)."""
+  return (not is_rocm() and compute_capability() == 80 and c == 256 and hdim == 1024 and m >= SPLIT_ROWS
+          and not (cuda_ops.msa_transition_supported(c, hdim, m, dtypes)
+                   and cuda_ops.available("msa_transition", cuda_ops.MSA_TRANSITION)))
+
+
+def _relu_proj_kernel(h_ref, b1_ref, w2_ref, b2_ref, *refs, eps, m, block_m, chunk, keep=False, next_ln=False):
+  # split_transition's second half: x + ReLU(h + b1) w2 + b2 for a block of rows, h streamed chunk columns at a time;
+  # next_ln as _kernel's. The output is x's buffer, read at the end.
+  refs = list(refs)
+  keep_ref = refs.pop(0) if keep else None
+  ns_ref, no_ref = (refs.pop(0), refs.pop(0)) if next_ln else (None, None)
+  _, o_ref = refs.pop(0), refs.pop(0)
+  y_ref = refs.pop(0) if next_ln else None
+  rows = (pl.program_id(0) * block_m + jnp.arange(block_m)) < m
+
+  def emit(out):
+    if y_ref is not None:
+      plgpu.store(y_ref, ln_rows(out, ns_ref, no_ref, eps).astype(y_ref.dtype), mask=rows[:, None])
+
+  def compute():
+    def body(k, acc):
+      ks = pl.ds(pl.multiple_of(k * chunk, chunk), chunk)
+      h = plgpu.load(h_ref.at[:, ks], mask=rows[:, None], other=0.0).astype(jnp.float32)
+      h = jnp.maximum(h + b1_ref[ks][None, :].astype(jnp.float32), 0.0).astype(w2_ref.dtype)
+      return acc + _dot(h, w2_ref[ks, :])
+
+    acc = jax.lax.fori_loop(0, h_ref.shape[1] // chunk, body, jnp.zeros((block_m, w2_ref.shape[1]), jnp.float32))
+    out = acc + b2_ref[...][None, :].astype(jnp.float32)
+    out = out + plgpu.load(o_ref, mask=rows[:, None], other=0.0).astype(jnp.float32)
+    rounded = out.astype(o_ref.dtype)
+    plgpu.store(o_ref, rounded, mask=rows[:, None])
+    emit(rounded.astype(jnp.float32))
+
+  def padding():  # a block keep marks nowhere: the output's buffer holds x already
+    emit(plgpu.load(o_ref, mask=rows[:, None], other=0.0).astype(jnp.float32))
+
+  unless_padding(keep_ref, rows, compute, padding)
+
+
+def split_transition(x, y, w1, b1, w2, b2, keep=None, *, eps=1e-5):
+  """x + ReLU(y w1 + b1) w2 + b2 for y = LN(x) already made, x's shape: fused_transition's residual update with the
+  first projection a GEMM of XLA's (cuBLAS) and the bias, ReLU, second projection and residual one kernel reading its
+  result. For the shapes split_supported names, against fused_transition_ln (whose kernel holds both projections' tiles,
+  two blocks an SM): 512 x 72 / 136 / 264 / 528 rows 0.349 -> 0.305, 0.614 -> 0.510, 1.07 -> 0.92, 2.07 -> 1.81 ms, the
+  error against the f32 reference 3.8e-3 -> 3.5e-3; LN(x) not counted - the module before emits it from its rows
+  (0.05 ms at 512 x 264). The kernel is bound by the hidden activation's traffic: no tile, warp count or cap moves it.
+  keep as fused_transition's."""
+  return _split_transition(x, y, w1, b1, w2, b2, keep, eps=eps)
+
+
+def split_transition_ln(x, y, w1, b1, w2, b2, next_scale, next_offset, keep=None, *, eps=1e-5, ln_dtype=None):
+  """split_transition's (x + transition(x), LN(that) with next_scale and next_offset in ln_dtype), as
+  fused_transition_ln's."""
+  return _split_transition(x, y, w1, b1, w2, b2, keep, next_scale, next_offset, eps=eps,
+                           ln_dtype=jnp.dtype(ln_dtype or x.dtype).name)
+
+
+@functools.partial(jax.jit, static_argnames=("eps", "ln_dtype"))
+def _split_transition(x, y, w1, b1, w2, b2, keep=None, next_scale=None, next_offset=None, *, eps=1e-5, ln_dtype=None):
+  c, hdim = w1.shape
+  xf = x.reshape(-1, c)
+  m = xf.shape[0]
+  emit = next_scale is not None
+  # f16 for the GEMM and its result (cuBLAS's fp16 kernel; 2% over bf16), the second dot accumulated in f32
+  h = jnp.dot(y.reshape(m, c).astype(jnp.float16), w1.astype(jnp.float16))
+  block_m, chunk = 64, 64
+  vec = lambda n: pl.BlockSpec((n,), lambda i: (0,))
+  rows = pl.BlockSpec((block_m, c), lambda i: (i, 0))
+  out = pl.pallas_call(
+      functools.partial(_relu_proj_kernel, eps=eps, m=m, block_m=block_m, chunk=chunk, keep=keep is not None,
+                        next_ln=emit),
+      grid=(pl.cdiv(m, block_m),),
+      in_specs=[pl.BlockSpec((block_m, hdim), lambda i: (i, 0)), vec(hdim), pl.BlockSpec((hdim, c), lambda i: (0, 0)),
+                vec(c)]
+           + ([] if keep is None else [pl.BlockSpec((block_m,), lambda i: (i,))])
+           + ([vec(c), vec(c)] if emit else []) + [rows],
+      out_specs=[rows, rows] if emit else rows,
+      out_shape=([jax.ShapeDtypeStruct((m, c), x.dtype), jax.ShapeDtypeStruct((m, c), jnp.dtype(ln_dtype))] if emit
+                 else jax.ShapeDtypeStruct((m, c), x.dtype)),
+      input_output_aliases={4 + (keep is not None) + 2 * emit: 0},
+      # three stages: 0.94 -> 0.89 ms over two at 135,168 rows
+      compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=3),
+      name="relu_projection",
+  )(h, b1, w2, b2, *([] if keep is None else [keep.reshape(m)]), *([next_scale, next_offset] if emit else []), xf)
+  return (out[0].reshape(x.shape), out[1].reshape(x.shape)) if emit else out.reshape(x.shape)
+
+
+def ref_split_transition(x, y, w1, b1, w2, b2, keep=None, *, eps=1e-5):
+  """float32 reference."""
+  f = lambda a: a.astype(jnp.float32)
+  return f(x) + jax.nn.relu(f(y) @ f(w1) + f(b1)) @ f(w2) + f(b2)
+
+
+def ref_split_transition_ln(x, y, w1, b1, w2, b2, next_scale, next_offset, keep=None, *, eps=1e-5, ln_dtype=None):
+  out = ref_split_transition(x, y, w1, b1, w2, b2, keep, eps=eps).astype(x.dtype)
+  return out, ref_ln(out.astype(jnp.float32), next_scale, next_offset, eps).astype(ln_dtype or x.dtype)
+
+
 SMALL_XLA = 1 << 19
+SPLIT_ROWS = 16_384
 
 
 def _xla_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep, *, eps, add_input):
