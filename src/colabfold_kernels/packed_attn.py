@@ -88,6 +88,10 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
         block_q, num_warps, maxnreg = 128, 4, 128
       elif not column and s >= 512:
         block_q, num_warps, maxnreg = 128, 4, 96
+        # seq_minor's contiguous keys take 64 a tile from 768 tokens, under 160 registers and three stages: 784 / 912 /
+        # 1,048 / 1,304 tokens 2.24 -> 2.17, 3.50 -> 3.35, 5.30 -> 5.19, 9.97 -> 9.64 ms (656: 1% slower)
+        if seq_minor and s >= 768 and num_stages is None:
+          block_k, maxnreg, num_stages = 64, 160, 3
     else:
       maxnreg = 128 if s % 128 == 0 else 96  # (no query left over: 1% at 256 / 384 / 768 tokens)
   # AF2's MSA attention on the A100 (8 heads of 32, f16), capped the same way: rows (biased) 64 queries on 2 warps at 128
