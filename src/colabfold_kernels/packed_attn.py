@@ -436,7 +436,11 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
     else:
       m_, w_ = 32, 8
     block_m, num_warps = block_m or m_, num_warps or w_
-  num_stages = num_stages or (1 if cc == 80 and a <= 128 else 2)
+  # the A100 to 128 channels took one stage; swept again with the tiles above, two are faster at every size (72 / 136 /
+  # 264 / 392 / 784 / 1,048 tokens: 0.0244 -> 0.0222 with three, then 0.0418 -> 0.0400, 0.1147 -> 0.1062,
+  # 0.194 -> 0.191, 0.696 -> 0.679, 1.215 -> 1.189 ms with two; level at 528), and with keep, whose branch one stage
+  # pays for, by 17-27% at 136 and 264 tokens
+  num_stages = num_stages or (3 if cc == 80 and a <= 128 and w is not None and m < 8192 else 2)
   slots = 0 if w is None else w.shape[0]
   heads = 0 if wb is None else wb.shape[1]
   vec = pl.BlockSpec((a,), lambda i: (0,))
