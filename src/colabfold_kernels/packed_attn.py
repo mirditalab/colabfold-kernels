@@ -29,10 +29,10 @@ GEMM_KEEP = True
 
 @functools.partial(jax.jit, static_argnames=(
     "sm_scale", "column", "block_q", "block_k", "num_warps", "num_stages", "half", "out_dtype", "group", "trim",
-    "cuda", "acc16", "max32", "maxnreg"))
+    "cuda", "acc16", "max32", "maxnreg", "seq_minor"))
 def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, column=False, block_q=None,
                      block_k=None, num_warps=None, num_stages=None, half=None, out_dtype=None, group=None, trim=False,
-                     cuda=True, acc16=None, max32=None, maxnreg=None):
+                     cuda=True, acc16=None, max32=None, maxnreg=None, seq_minor=False):
   """p [X, Y, G, H, D] (G = 3, or 4 with a gate); bias [H, Sq, Sk] or None; kmask [batch, Sk] bool;
   gate_bias [H, D] when G == 4. Rows: batch X, sequence Y; column: batch Y, sequence X.
   kv [X, Y, 2, H, D], the k and v slots in e4m3, leaves p with q and the gate: both dots then run e4m3.
@@ -40,16 +40,23 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   The output is out_dtype, else p's. group: batches a q block runs adjacent (see the grid), 0 for none; by default 16
   once the bias outgrows half the L2, else none.
   trim: skip what padding costs (see trim_limits): a row's key blocks past its last unmasked key, and every query past
-  the last token any row lets through; those queries and rows with no unmasked key give zeros."""
+  the last token any row lets through; those queries and rows with no unmasked key give zeros.
+  seq_minor (rows only): p is [X, G, H, Y, D], ln_projection's seq_minor layout - a (slot, head)'s keys contiguous
+  along the sequence, where the packed layout spreads a key tile's 64-byte pieces over a kilobyte each. The A100's
+  triangle attention at 264 / 528 / 1,048 tokens: 0.164 -> 0.156, 0.772 -> 0.742, 5.42 -> 5.30 ms, the same bits."""
   kmask, lead, limits = split_kmask(kmask)
-  X, Y, G, H, D = p.shape
+  if seq_minor:
+    assert not column and kv is None
+    X, G, H, Y, D = p.shape
+  else:
+    X, Y, G, H, D = p.shape
   rocm = is_rocm()
   half = (p.dtype == jnp.float16 and kv is None) if half is None else half
   assert not (half and kv is not None)
   G += 0 if kv is None else 2
   gated = G == 4
   assert G in (3, 4) and (gate_bias is not None) == gated
-  if (cuda and CUDA_ATTENTION and gated and not rocm and cuda_attn.supported(p, kv, half, kv is not None, column)
+  if (cuda and CUDA_ATTENTION and gated and not rocm and not seq_minor and cuda_attn.supported(p, kv, half, kv is not None, column)
       and cuda_attn.available()):
     # the hand-scheduled kernel: ~1.25x the Triton one on the A100 (cuda_attn)
     return cuda_attn.attention(p, bias, kmask, gate_bias, sm_scale=sm_scale, column=column,
@@ -136,6 +143,10 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
     q_spec = lambda slot: pl.BlockSpec((block_q, None, None, None, dk), at(lambda i, h, j: (i, j, slot, h, 0)))
     kv_spec = lambda slot: pl.BlockSpec((s, None, None, None, dk), at(lambda i, h, j: (0, j, slot, h, 0)))
     o_spec = pl.BlockSpec((block_q, None, None, dk), at(lambda i, h, j: (i, j, h, 0)))
+  elif seq_minor:
+    q_spec = lambda slot: pl.BlockSpec((None, None, None, block_q, dk), at(lambda i, h, j: (j, slot, h, i, 0)))
+    kv_spec = lambda slot: pl.BlockSpec((None, None, None, s, dk), at(lambda i, h, j: (j, slot, h, 0, 0)))
+    o_spec = pl.BlockSpec((None, block_q, None, dk), at(lambda i, h, j: (j, i, h, 0)))
   else:
     q_spec = lambda slot: pl.BlockSpec((None, block_q, None, None, dk), at(lambda i, h, j: (j, i, slot, h, 0)))
     kv_spec = lambda slot: pl.BlockSpec((None, s, None, None, dk), at(lambda i, h, j: (j, 0, slot, h, 0)))
@@ -266,10 +277,11 @@ def ref_packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, c
 
 
 def attention_via(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, column=False, attention, out_dtype=None,
-                  trim=False):
+                  trim=False, seq_minor=False):
   """packed_attention through a differentiable heads-major attention(q, k, v, mask_bias, bias, scale):
   the backward's reference, so the backward runs that kernel's backward."""
   kmask = split_kmask(kmask)[0]
+  p = jnp.transpose(p, (0, 3, 1, 2, 4)) if seq_minor else p
   p = p if kv is None else unsplit_kv(p, kv)
   pp = jnp.swapaxes(p, 0, 1) if column else p
   q, k, v = (jnp.swapaxes(pp[:, :, i], 1, 2) for i in range(3))
@@ -313,6 +325,12 @@ def transposed_columns():
   return compute_capability() == 80 and not is_rocm()
 
 
+def seq_minor_layout(s):
+  """Whether a triangle attention over s tokens runs faster from ln_projection's seq_minor layout (the A100 from 192
+  tokens: below, the projection and the attention are both level or slower)."""
+  return compute_capability() == 80 and not is_rocm() and s >= 192
+
+
 def slab_rows(x, start, slab):
   """x's rows the slab maps to, gathered: the XLA form of ln_projection's and output_projection's slab."""
   return x[slab_index(start, slab)]
@@ -333,7 +351,7 @@ def ln_projection_supported(a, n=None):
 
 
 def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, heads, f8_slots, f8_scales, keep, slab,
-                    bias_dot, slab_loop=False, columns=128):
+                    bias_dot, slab_loop=False, columns=128, seq_minor=None):
   # refs: w [slots, a, n] if slots, wb [a, heads padded] (bias_dot) or [heads, a] if heads, keep [block_m] if keep, then
   # the outputs in the same order, the e4m3 one last
   refs = list(refs)
@@ -363,6 +381,13 @@ def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, hea
       def body(g, carry):
         for c0 in range(0, n, chunk):
           out = _dot(y, w_ref[g, :, pl.ds(c0, chunk)])
+          if seq_minor is not None:
+            # p_ref the whole [X * slots * H * Y, D] output: this (slot, head)'s chunk at the block's Y positions
+            sy, sh = seq_minor
+            r = pl.program_id(0) * block_m + jnp.arange(block_m)
+            at = (r // sy) * (slots * sh * sy) + (g * sh + c0 // chunk) * sy + r % sy
+            plgpu.store(p_ref.at[at], out.astype(p_ref.dtype), mask=rows[:, None])
+            continue
           plgpu.store(p_ref.at[:, pl.ds(pl.multiple_of(g * n + c0, chunk), chunk)], out.astype(p_ref.dtype),
                       mask=rows[:, None])
         return carry
@@ -395,9 +420,10 @@ def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, hea
 
 
 @functools.partial(jax.jit, static_argnames=("eps", "block_m", "num_warps", "num_stages", "f8_slots", "f8_scales",
-                                             "p_dtype", "slab"))
+                                             "p_dtype", "slab", "seq_minor", "columns", "maxnreg"))
 def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None, *, eps=1e-5, block_m=None,
-                  num_warps=None, num_stages=None, f8_slots=(), f8_scales=None, p_dtype=None, slab=None):
+                  num_warps=None, num_stages=None, f8_slots=(), f8_scales=None, p_dtype=None, slab=None,
+                  seq_minor=None, columns=None, maxnreg=None):
   """LN(x) projected by each slot of w and by wb, from one read of x [M, a].
 
   w [G, a, n] gives p [M, G*n], the packed projection; wb [a, h] gives the bias channel-major [h, M].
@@ -408,6 +434,10 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   zero everywhere nothing.
   slab (m, seg, stride), static, and start, int32 [1]: x is the whole pair and M the slab's m rows slab_index maps, read
   in place (a slab of triangle attention's batch, no copy of it).
+  seq_minor (Y, H): p comes [M / Y * G * H * Y, n / H], that is [X, G, H, Y, D] flat - packed_attention's seq_minor
+  layout, each (slot, head) written as its own chunk at the block's Y positions (the A100, w with no keep or e4m3
+  slots). Faster to write than the packed layout too: 264 / 528 / 1,048 tokens 0.106 -> 0.101, 0.332 -> 0.315,
+  1.186 -> 1.141 ms.
   """
   f8_scales = f8_scales or (1.0,) * len(f8_slots)
   m, a = x.shape
@@ -428,6 +458,8 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   # swept on the L40S at the triangle attention's 4 x 128 outputs: 30% over 64 rows x 4 warps; on the A100 128 x 8 is
   # 1.15-2.08x over 64 x 4 up to 128 channels, 32 x 4 1.15x at 256 (where 64 x 4 is 2.4x slower); on sm_120 at 128 channels
   # 64 x 8 is 1.39x over 32 x 8 at 1,024 tokens (1.45 -> 1.04 ms) and 1.37x at 512 (weights re-read from L2 per block)
+  columns_, maxnreg_ = columns, maxnreg
+  tiles_default = block_m is None and num_warps is None and maxnreg is None
   columns, maxnreg = 128, None
   if block_m is None or num_warps is None:
     if cc == 80 and a <= 128 and m < 16_384 and w is not None and not f8_slots:
@@ -455,6 +487,14 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
     else:
       m_, w_ = 32, 8
     block_m, num_warps = block_m or m_, num_warps or w_
+  if columns_ is not None:
+    columns, maxnreg = columns_, maxnreg_
+  if seq_minor is not None:
+    assert w is not None and keep is None and not f8_slots and SLOT_LOOP and cc == 80 and a <= 128
+    columns = w.shape[2] // seq_minor[1]
+    if tiles_default:
+      # swept at 136..1,048 tokens: 128 rows on 4 warps under a 160-register cap, 64 rows uncapped past 600,000 rows
+      block_m, num_warps, maxnreg = (128, 4, 160) if m < 600_000 else (64, 4, None)
   # the A100 to 128 channels took one stage; swept again with the tiles above, two are faster at every size (72 / 136 /
   # 264 / 392 / 784 / 1,048 tokens: 0.0244 -> 0.0222 with three, then 0.0418 -> 0.0400, 0.1147 -> 0.1062,
   # 0.194 -> 0.191, 0.696 -> 0.679, 1.215 -> 1.189 ms with two; level at 528), and with keep, whose branch one stage
@@ -469,8 +509,13 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
     n = w.shape[2]
     in_specs.append(pl.BlockSpec(w.shape, lambda i: (0, 0, 0)))
     args.append(w)
-    out_specs.append(pl.BlockSpec((block_m, (slots - len(f8_slots)) * n), lambda i: (i, 0)))
-    out_shape.append(jax.ShapeDtypeStruct((m, (slots - len(f8_slots)) * n), p_dtype or x.dtype))
+    if seq_minor is not None:
+      shape = (m * slots * seq_minor[1], n // seq_minor[1])
+      out_specs.append(pl.BlockSpec(shape, lambda i: (0, 0)))
+      out_shape.append(jax.ShapeDtypeStruct(shape, p_dtype or x.dtype))
+    else:
+      out_specs.append(pl.BlockSpec((block_m, (slots - len(f8_slots)) * n), lambda i: (i, 0)))
+      out_shape.append(jax.ShapeDtypeStruct((m, (slots - len(f8_slots)) * n), p_dtype or x.dtype))
   # the bias heads as one dot where that pays (sm_80); elsewhere row reductions: the dot pads a few heads to 16 columns
   bias_dot = cc == 80
   if heads:
@@ -492,7 +537,7 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
       functools.partial(_ln_proj_kernel, eps=eps, m=m, block_m=block_m, slots=slots, heads=heads,
                         f8_slots=f8_slots, f8_scales=f8_scales, keep=keep is not None, bias_dot=bias_dot,
                         slab=None if slab is None else slab[1:], slab_loop=SLOT_LOOP and cc == 80 and a <= 128,
-                        columns=columns),
+                        columns=columns, seq_minor=seq_minor),
       grid=(pl.cdiv(m, block_m),),
       in_specs=in_specs,
       out_specs=out_specs,
@@ -507,9 +552,13 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
 
 
 def ref_ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None, *, eps=1e-5, f8_slots=(),
-                      f8_scales=None, p_dtype=None, slab=None):
+                      f8_scales=None, p_dtype=None, slab=None, seq_minor=None):
   x = x if slab is None else slab_rows(x, start, slab)
   y = ref_ln(x.astype(jnp.float32), ln_scale, ln_offset, eps)
+  if seq_minor is not None:
+    sy, sh = seq_minor
+    p = jnp.einsum('ma,gan->mgn', y, w.astype(jnp.float32)).reshape(-1, sy, w.shape[0], sh, w.shape[2] // sh)
+    return jnp.transpose(p, (0, 2, 3, 1, 4)).reshape(-1, w.shape[2] // sh), None if wb is None else (y @ wb.astype(jnp.float32)).T
   b = None if wb is None else (y @ wb.astype(jnp.float32)).T
   if w is None:
     return None, b

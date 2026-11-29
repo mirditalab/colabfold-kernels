@@ -127,20 +127,21 @@ def _mgpu_attn():
     return None
 
 
-def _mosaic_or_triton(p, bias, kmask, gate_bias=None, p8=None, *, sm_scale, column=False, out_dtype=None, trim=False):
+def _mosaic_or_triton(p, bias, kmask, gate_bias=None, p8=None, *, sm_scale, column=False, out_dtype=None, trim=False,
+                      seq_minor=False):
   """The Mosaic GPU kernel where it runs, else Triton's. p8 holds the e4m3 slots fp8_attention chose for that kernel."""
   from colabfold_kernels import packed_attn as pa
   # without a bias Triton's kernel is the faster one at an MSA's depth: Mosaic GPU's overlaps the bias it no longer
   # reads; e4m3 slots fp8_attention_slots chose for Mosaic GPU stay there, on a zero bias
-  s = p.shape[0 if column else 1]
-  if (bias is not None or p8 is not None) and _mosaic_runs(p.shape[-1], p.dtype, s):
+  s = p.shape[3 if seq_minor else 0 if column else 1]
+  if not seq_minor and (bias is not None or p8 is not None) and _mosaic_runs(p.shape[-1], p.dtype, s):
     kmask = pa.split_kmask(kmask)[0]
     if bias is None:
       import jax.numpy as jnp
       bias = jnp.zeros((p.shape[3], s, s), p.dtype)
     return _mgpu_attn().packed_attention(p, bias, kmask, gate_bias, p8, sm_scale=sm_scale, column=column, trim=trim)
   return pa.packed_attention(p, bias, kmask, gate_bias, p8, sm_scale=sm_scale, column=column, out_dtype=out_dtype,
-                             trim=trim)
+                             trim=trim, seq_minor=seq_minor)
 
 
 def half_attention(global_config):
@@ -178,7 +179,7 @@ def packed_attention(global_config, dtype, key_dim, value_dim):
     return None
   fwd = _mosaic_or_triton if global_config.get('mosaic_gpu', True) else pa.packed_attention
   # a half-softmax p comes in f16; the output stays in the model's dtype
-  call = differentiable_via(fwd, ref, nondiff=('sm_scale', 'column', 'out_dtype', 'trim'))
+  call = differentiable_via(fwd, ref, nondiff=('sm_scale', 'column', 'out_dtype', 'trim', 'seq_minor'))
   return functools.partial(call, out_dtype=dtype, trim=global_config.get('trim_padding', False))
 
 
@@ -376,7 +377,7 @@ def ln_projection(global_config, dtype, num_channel, num_output=None):
   if not pa.ln_projection_supported(num_channel, num_output):
     return None
   call = differentiable_via(pa.ln_projection, pa.ref_ln_projection,
-                            nondiff=('eps', 'f8_slots', 'f8_scales', 'p_dtype', 'slab'))
+                            nondiff=('eps', 'f8_slots', 'f8_scales', 'p_dtype', 'slab', 'seq_minor'))
   # the packed slots in f16 for the half softmax packed_attention then runs (half_attention); the bias stays in dtype
   if num_output is not None and half_attention(global_config):
     import jax.numpy as jnp
@@ -391,6 +392,17 @@ def transposed_columns(global_config, dtype, n):
     return None
   from colabfold_kernels import packed_attn as pa
   return pa.transposed_slab(n) if pa.transposed_columns() else None
+
+
+def seq_minor_layout(global_config, dtype, s):
+  """Whether the triangle attention over s tokens takes ln_projection's and packed_attention's seq_minor layout
+  (packed_attn.seq_minor_layout: Pallas's half softmax on the A100)."""
+  if not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None or not half_attention(global_config):
+    return False
+  if global_config.get('mosaic_gpu', True) and _mosaic_runs(32, dtype, s):
+    return False
+  from colabfold_kernels import packed_attn as pa
+  return pa.seq_minor_layout(s)
 
 
 def output_projection(global_config, dtype, num_input, num_output):
