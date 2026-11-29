@@ -167,13 +167,21 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   a100_half = half and not rocm and not fp8 and compute_capability() == 80
   acc16 = a100_half if acc16 is None else acc16
   max32 = a100_half if max32 is None else max32
+  # the A100's half path: the last q block holds s % block_q queries and costs a whole block's time (at 528 tokens one
+  # block in 9 of the rows' and one in 5 of the columns' for 16 queries). When they fit a tile half block_q or less, that
+  # block runs the kernel on one (16 queries at least, the same key tile: wider ones spill under the cap) - triangle
+  # rows 264 / 528 tokens 0.172 -> 0.166, 0.800 -> 0.781 ms, columns 0.189 -> 0.175, 0.867 -> 0.818; the MSA's rows at
+  # 512 x 264 0.551 -> 0.529, its columns at 520 rows 0.700 -> 0.662; the extra MSA's level at 264 tokens
+  tail = s % block_q
+  narrow = max(16, 1 << (tail - 1).bit_length()) if a100_half and tail else None
+  narrow = (narrow, block_k) if narrow and narrow <= block_q // 2 else None
   return pl.pallas_call(
       functools.partial(_kernel, sm_scale=sm_scale, block_q=block_q, block_k=block_k, sq=s, d=D,
                         chunks=chunks, gated=gated, fp8=fp8, prefix=True, half=half, group=group or 1, trim=trim,
                         log2_bias=log2_bias, biased=biased, acc16=acc16 and half, max32=max32 and half,
                         # the A100's half path: the row sum's dot one tensor-core tile wide, 8 fewer f32 registers a
                         # thread and half its rescale - rows 0.847 -> 0.826 ms at 528 tokens, columns 0.916 -> 0.868
-                        sum_cols=8 if a100_half else 16),
+                        sum_cols=8 if a100_half else 16, narrow=narrow),
       grid=grid,
       in_specs=in_specs,
       out_specs=o_spec,
@@ -543,7 +551,8 @@ def output_projection(o, w, b, residual=None, keep=None, start=None, *, block_m=
   few_m = cc == 80 and c == 256 and m < 1024
   block_m = block_m or (128 if wide_m else 16 if few_m else 64)
   # a small pair on the A100 (under 16,384 rows): 8 warps and three stages, 1.11x at 5,184 rows
-  small_pair = cc == 80 and c == 128 and m < 131_072  # (264^2: 1.04x)
+  # (mid-sized pairs, to 131,072 rows, keep 4 warps and two stages: 1.04-1.08x on those at 136^2 and 264^2)
+  small_pair = cc == 80 and c == 128 and m < 16_384
   num_warps = num_warps or (4 if few_m else 8 if c > 128 or small_pair else 4)
   num_stages = num_stages or (3 if wide_m or small_pair or few_m else 2)
   rows = (pl.BlockSpec((block_m, c), lambda i: (i, 0)) if slab is None
