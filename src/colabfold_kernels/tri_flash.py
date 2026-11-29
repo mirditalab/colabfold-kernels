@@ -85,7 +85,7 @@ def _chunks(d):
 
 def _kernel(q_ref, k_ref, v_ref, *rest,
             sm_scale, block_q, block_k, sq, d, chunks, gated=False, fp8=False, prefix=False, half=False, group=1,
-            trim=False, log2_bias=False, biased=True, acc16=False, max32=False, sum_cols=16, narrow=None):
+            trim=False, log2_bias=False, biased=True, acc16=False, max32=False, sum_cols=16, narrow=None, tail_k=None):
   # gated: a gate [block_q, W] and its bias [W] come first, the output is o * sigmoid(gate + bias)
   # fp8: k and v come in e4m3 (fp8_supported), q is cast here, both dots accumulate in fp32
   # prefix: the row's count of leading keys before its first masked one comes first; the key blocks wholly inside it
@@ -142,11 +142,14 @@ def _kernel(q_ref, k_ref, v_ref, *rest,
       # tail: the one key block that runs past Sk; every other block is whole and needs no bounds masks
       o_prev, m_prev, l_prev = carry
       # the tail's start is traced: a static one past Sk - bk fails the slice bounds check its mask makes safe
-      start = jnp.int32(j * bk) if tail else pl.multiple_of(j * bk, bk)
-      kb = (start + jnp.arange(bk)) < sk if tail else None        # [bk] in-bounds keys
-      sl = pl.dslice(start, bk)
+      # (tail_k: the tail's tile, when its sk % bk keys fit a narrower one)
+      tk = (tail_k or bk) if tail else bk
+      exact = tail and sk % bk == tk  # the tail's keys fill its tile: no bounds masks, and a static start
+      start = (sk // bk) * bk if exact else jnp.int32(j * bk) if tail else pl.multiple_of(j * bk, bk)
+      kb = (start + jnp.arange(tk)) < sk if tail and not exact else None        # [tk] in-bounds keys
+      sl = pl.dslice(start, tk)
       if half:
-        return half_body(sl, kb, masked, o_prev, m_prev, l_prev)
+        return half_body(sl, kb, masked, o_prev, m_prev, l_prev, tk)
       qk = None
       for qc, (off, w), c in zip(qs, chunks, cols):
         m = _and(None if kb is None else kb[:, None], None if c is None else c[None, :])
@@ -175,7 +178,7 @@ def _kernel(q_ref, k_ref, v_ref, *rest,
         o_next.append(corr[:, None] * oc + _dot(s.astype(vc.dtype), vc))
       return o_next, m_next, l_next
 
-    def half_body(sl, kb, masked, o_prev, m_prev, l_prev):
+    def half_body(sl, kb, masked, o_prev, m_prev, l_prev, tk):
       qk = None
       for qc, (off, w), c in zip(qs, chunks, cols):
         m = _and(None if kb is None else kb[:, None], None if c is None else c[None, :])
@@ -199,7 +202,7 @@ def _kernel(q_ref, k_ref, v_ref, *rest,
         m_next = jnp.maximum(m_prev, jnp.max(qk, axis=-1))
       corr = exp2(m_prev.astype(jnp.float32) - m_next.astype(jnp.float32))
       s = sub_exp2_h(qk, jnp.broadcast_to(m_next[:, None], qk.shape))
-      l_next = l_prev if ones_col else corr[:, None] * l_prev + _dot(s, jnp.ones((bk, sum_cols), jnp.float16))
+      l_next = l_prev if ones_col else corr[:, None] * l_prev + _dot(s, jnp.ones((tk, sum_cols), jnp.float16))
       o_next = []
       for oc, (off, w), c in zip(o_prev, chunks, cols):
         m = _and(None if kb is None else kb[:, None], None if c is None else c[None, :])

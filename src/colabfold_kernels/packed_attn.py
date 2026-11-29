@@ -181,7 +181,9 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
                         log2_bias=log2_bias, biased=biased, acc16=acc16 and half, max32=max32 and half,
                         # the A100's half path: the row sum's dot one tensor-core tile wide, 8 fewer f32 registers a
                         # thread and half its rescale - rows 0.847 -> 0.826 ms at 528 tokens, columns 0.916 -> 0.868
-                        sum_cols=8 if a100_half else 16, narrow=narrow),
+                        sum_cols=8 if a100_half else 16, narrow=narrow,
+                        # and the last key tile 16 keys wide when s % block_k fit: rows at 528 tokens 0.782 -> 0.773
+                        tail_k=16 if a100_half and block_k > 16 and 0 < s % block_k <= 16 else None),
       grid=grid,
       in_specs=in_specs,
       out_specs=o_spec,
