@@ -59,7 +59,7 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   gated = G == 4
   assert G in (3, 4) and (gate_bias is not None) == gated
   if (cuda and CUDA_ATTENTION and gated and not rocm and not seq_minor and cuda_attn.supported(p, kv, half, kv is not None, column)
-      and cuda_attn.available()):
+      and not _small_triangle(H * D, Y if not column else X, bias is not None) and cuda_attn.available()):
     # the hand-scheduled kernel: ~1.25x the Triton one on the A100 (cuda_attn)
     # (a ready bias is the half softmax's, negated; CckAttention takes the log2 domain's own sign)
     return cuda_attn.attention(p, -bias if bias_ready else bias, kmask, gate_bias, sm_scale=sm_scale, column=column,
@@ -287,10 +287,16 @@ def ref_packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, c
   return ref_trimmed(o, kmask, column) if trim else o
 
 
-def takes_cuda(batches, head_dim, seq_minor=False):
+def _small_triangle(width, s, biased):
+  """The triangle attention (128 wide, biased) below 192 keys stays on the Triton kernel: with its bias written ready
+  (ln_projection's bias_rows) it is the faster one there - a 68-residue fold 59.2 -> 58.7 ms."""
+  return width == 128 and biased and s < 192
+
+
+def takes_cuda(batches, head_dim, seq_minor=False, width=None, s=None):
   """Whether packed_attention hands a gated f16 attention of this shape to CckAttention (cuda_attn)."""
   return (CUDA_ATTENTION and not is_rocm() and not seq_minor and head_dim == 32 and batches >= 64
-          and cuda_attn.available())
+          and not (width is not None and _small_triangle(width, s, True)) and cuda_attn.available())
 
 
 def bias_stride(s):

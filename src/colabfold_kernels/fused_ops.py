@@ -405,7 +405,7 @@ def seq_minor_layout(global_config, dtype, s):
   return pa.seq_minor_layout(s)
 
 
-def attention_bias_stride(global_config, dtype, s, batches, head_dim, seq_minor=False):
+def attention_bias_stride(global_config, dtype, s, batches, head_dim, seq_minor=False, width=None):
   """-> the stride at which ln_projection writes an attention over s keys its bias ready (its bias_rows, with
   packed_attention's bias_ready), or None where the attention takes the plain bias: Pallas's half softmax on the A100,
   for the batches CckAttention does not take (it reads the plain bias as it is)."""
@@ -417,7 +417,7 @@ def attention_bias_stride(global_config, dtype, s, batches, head_dim, seq_minor=
   if global_config.get('mosaic_gpu', True) and _mosaic_runs(32, dtype, s):
     return None
   from colabfold_kernels import packed_attn as pa
-  return None if pa.takes_cuda(batches, head_dim, seq_minor) else pa.bias_stride(s)
+  return None if pa.takes_cuda(batches, head_dim, seq_minor, width, s) else pa.bias_stride(s)
 
 
 def output_projection(global_config, dtype, num_input, num_output):
