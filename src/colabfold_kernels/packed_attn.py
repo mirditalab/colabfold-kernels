@@ -73,8 +73,16 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
       # columns wide (sum_cols) the rows hold at 96 from 192 tokens, at every length: 264 / 528 / 784 / 1,048 tokens
       # 0.180 -> 0.172, 0.846 -> 0.809, 2.59 -> 2.47, 5.88 -> 5.64 ms
       block_q, block_k, num_warps, maxnreg = 32 if s < 128 else 64, 32, 2, 112 if column or s < 192 else 96
+      # With the last q block on a narrow tile (below) the rows take the columns' 128 queries on 4 warps too: capped at
+      # 128 where no query is left over (256 / 384 / 640 / 768 tokens 0.136 -> 0.128, 0.328 -> 0.311, 1.27 -> 1.19,
+      # 2.19 -> 2.05 ms), at 96 from 512 tokens otherwise (656 / 912 / 1,048 / 1,304: 1.37 -> 1.35, 3.72 -> 3.57,
+      # 5.54 -> 5.41, 10.5 -> 10.2; level at 528, slower below: 392 tokens 0.380 -> 0.384, 264 0.164 -> 0.169)
+      if not column and s >= 256 and s % 128 == 0:
+        block_q, num_warps, maxnreg = 128, 4, 128
+      elif not column and s >= 512:
+        block_q, num_warps, maxnreg = 128, 4, 96
     else:
-      maxnreg = 96
+      maxnreg = 128 if s % 128 == 0 else 96  # (no query left over: 1% at 256 / 384 / 768 tokens)
   # AF2's MSA attention on the A100 (8 heads of 32, f16), capped the same way: rows (biased) 64 queries on 2 warps at 128
   # from 64 MSA rows - 512 rows x 136 / 264 / 528 tokens 0.300 -> 0.268, 0.632 -> 0.575, 1.769 -> 1.602 ms (the CUDA
   # kernel at 264: 0.520), and slower below 32 rows; columns (unbiased) 128 queries x 32 keys at 96 for 256..768 MSA
