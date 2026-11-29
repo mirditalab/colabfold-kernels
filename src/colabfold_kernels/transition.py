@@ -12,7 +12,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
-from colabfold_kernels import cuda_ops
+from colabfold_kernels import cuda_ops, layered
 from colabfold_kernels.device import compute_capability, is_rocm
 
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
@@ -180,8 +180,7 @@ def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1
                            num_stages=num_stages, acc16=acc16, ln_dtype=next_ln[2])
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "add_input", "block_m", "chunk", "num_warps",
-                                             "num_stages", "acc16", "ln_dtype"))
+@layered.jit(static_argnames=("eps", "add_input", "block_m", "chunk", "num_warps", "num_stages", "acc16", "ln_dtype"))
 def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_scale=None, next_offset=None, *, eps=1e-5,
                       add_input=False, block_m=None, chunk=None, num_warps=None, num_stages=None, acc16=None,
                       ln_dtype=None):
@@ -234,7 +233,8 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
   assert c & (c - 1) == 0 and 16 <= c <= 256 and hdim % 64 == 0, (c, hdim)
   vec = lambda n: pl.BlockSpec((n,), lambda i: (0,))
   rows = pl.BlockSpec((block_m, c), lambda i: (i, 0))
-  out = pl.pallas_call(
+  n_in = 7 + (keep is not None) + 2 * emit
+  out = layered.pallas_call(
       functools.partial(_kernel, eps=eps, m=m, block_m=block_m, chunk=chunk, add_input=add_input, acc16=acc16,
                         keep=keep is not None, next_ln=emit,
                         # the A100 where a block's rows are 16,384 elements (AF2's MSA, and its pair from 131,072 rows):
@@ -253,6 +253,8 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
       input_output_aliases={0: 0} if add_input else {},
       compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=num_stages),
       name="fused_transition",
+      # (the LayerNorms and both linears: read from the stack's parameters inside a layer stack)
+      weights=(1, 2, 3, 4, 5, 6) + ((n_in - 2, n_in - 1) if emit else ()),
   )(xf, ln_scale, ln_offset, w1, b1, w2, b2, *([] if keep is None else [keep.reshape(m)]),
     *([next_scale, next_offset] if emit else []))
   return (out[0].reshape(x.shape), out[1].reshape(x.shape)) if emit else out.reshape(x.shape)
