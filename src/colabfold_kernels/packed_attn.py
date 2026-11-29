@@ -606,7 +606,8 @@ def output_projection_ln(o, w, b, residual, ln_scale, ln_offset, keep=None, *, e
   few_m = cc == 80 and c == 256 and m < 1024
   block_m = block_m or (16 if few_m else 64)
   num_warps = num_warps or 4
-  num_stages = num_stages or (3 if few_m else 2)
+  # (the A100 at 256 channels, with keep: three stages 2-3% over two from 512 x 72 to 512 x 528 rows)
+  num_stages = num_stages or (3 if few_m or (cc == 80 and c == 256) else 2)
   rows = pl.BlockSpec((block_m, c), lambda i: (i, 0))
   vec = pl.BlockSpec((c,), lambda i: (0,))
   extra, specs = [residual], [rows]

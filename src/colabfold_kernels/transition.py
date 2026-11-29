@@ -213,7 +213,11 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
   # the A100 below 16,384 rows (a pair under ~128 residues): 64-row blocks fill more of the GPU, the intermediate in
   # 128-column chunks - 1.37x at 5,184 rows, and 1.2-1.35x slower from 69,696 up
   sm80_small = sm80_128 and m < 16_384
-  sm80_mid = sm80_128 and m < 131_072  # (264^2: 64-row blocks, 1.05x)
+  # (264^2: 64-row blocks, 1.05x) - without keep. With it (the model's call: a block's branch on its rows) 128-row
+  # blocks and an f32 accumulator are the faster form from 16,384 rows: 136 / 200 / 264 / 392 / 528 tokens
+  # 0.064 -> 0.054, 0.093 -> 0.081, 0.150 -> 0.122, 0.290 -> 0.269, 0.476 -> 0.452 ms, level at 784
+  kept = sm80_128 and keep is not None and m >= 16_384
+  sm80_mid = sm80_128 and m < 131_072 and not kept
   block_m = block_m or (64 if wide or rocm or sm80_small or sm80_mid else 128)
   chunk = chunk or (128 if sm80_small else None)
   # the A100 at 128 channels: 64-column chunks over 4 warps, 1.09x over 128 x 8 at 528 tokens
@@ -223,9 +227,9 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
   num_warps = num_warps or (8 if wide and not sm80_wide else 4)
   # and its second dot accumulated in f16 from 16,384 rows (half the output tile's registers): 0.315 -> 0.294 ms at
   # 32,768 rows, 1.12 -> 1.06 at 135,168, 4.25 -> 4.03 at 540,672, the error against the f32 reference unchanged
-  # (3.8e-3); 3% slower at 4,096 rows. At 128 channels (AF2's pair) from 16,384 to 300,000 rows: 264 / 392 / 528
-  # tokens 0.163 -> 0.156, 0.320 -> 0.307, 0.533 -> 0.515 ms (the error 3.6e-3 -> 3.4e-3); level below, 1% slower above
-  acc16 = ((sm80_wide or sm80_128) and m >= 16_384) if acc16 is None else acc16
+  # (3.8e-3); 3% slower at 4,096 rows. Not at 128 channels (AF2's pair): 3% there without keep, and slower with it
+  # (above) - and keep's rows are computed as without it, so one accumulator serves both
+  acc16 = (sm80_wide and m >= 16_384) if acc16 is None else acc16
   num_stages = num_stages or (1 if wide or rocm else 2)
   assert c & (c - 1) == 0 and 16 <= c <= 256 and hdim % 64 == 0, (c, hdim)
   vec = lambda n: pl.BlockSpec((n,), lambda i: (0,))
