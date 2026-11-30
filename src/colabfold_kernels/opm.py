@@ -12,6 +12,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
+from colabfold_kernels import layered
 from colabfold_kernels.device import is_rocm
 from colabfold_kernels.transition import ln_rows, ref_ln, unless_padding
 
@@ -33,7 +34,7 @@ def proj_supported(c, k):
   return c & (c - 1) == 0 and 16 <= c <= 256 and k & (k - 1) == 0 and 16 <= k <= 64
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "block_m", "num_warps", "num_stages"))
+@layered.jit(static_argnames=("eps", "block_m", "num_warps", "num_stages"))
 def opm_projection(x, ln_scale, ln_offset, lw, lb, rw, rb, mask, *, eps=1e-5, block_m=None, num_warps=None,
                    num_stages=1):
   c, k = x.shape[-1], lw.shape[1]
@@ -43,8 +44,9 @@ def opm_projection(x, ln_scale, ln_offset, lw, lb, rw, rb, mask, *, eps=1e-5, bl
   num_warps = num_warps or (4 if block_m == 64 else 8)
   vec = lambda n: pl.BlockSpec((n,), lambda i: (0,))
   out_s = pl.BlockSpec((block_m, k), lambda i: (i, 0))
-  la, ra = pl.pallas_call(
+  la, ra = layered.pallas_call(
       functools.partial(_proj_kernel, eps=eps, m=m, block_m=block_m),
+      weights=range(1, 7),
       grid=(pl.cdiv(m, block_m),),
       in_specs=[pl.BlockSpec((block_m, c), lambda i: (i, 0)), vec(c), vec(c),
                 pl.BlockSpec((c, k), lambda i: (0, 0)), vec(k),
@@ -95,7 +97,7 @@ def supported(k, f):
   return k % 32 == 0 and f & (f - 1) == 0 and 16 <= f <= 128
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "block_m", "num_warps", "num_stages"))
+@layered.jit(static_argnames=("eps", "block_m", "num_warps", "num_stages"))
 def opm_update(lhs, t, bias, norm, residual=None, keep=None, *, eps=1e-3, block_m=64, num_warps=4, num_stages=2):
   """lhs [B, K]; t [K, D, F]; bias [F]; norm [B, D]; residual [B, D, F]; keep [B, D] with the residual: a block it
   leaves out (all zero, the bucket's padding) keeps the residual without the work.
@@ -109,8 +111,9 @@ def opm_update(lhs, t, bias, norm, residual=None, keep=None, *, eps=1e-3, block_
   extra = [] if residual is None else [residual]
   keeps = [] if residual is None or keep is None else [keep]
   # d innermost: a block of lhs is reused across the row of pair blocks, and all of t stays in L2
-  return pl.pallas_call(
+  return layered.pallas_call(
       functools.partial(_kernel, m=B, block_m=block_m, block_k=block_k, eps=eps, keep=bool(keeps)),
+      weights=(2,),  # (the bias)
       grid=(pl.cdiv(B, block_m), D),
       in_specs=[pl.BlockSpec((block_m, K), lambda i, d: (i, 0)), pl.BlockSpec((K, None, F), lambda i, d: (0, d, 0)),
                 pl.BlockSpec((F,), lambda i, d: (0,)), pl.BlockSpec((block_m, None), lambda i, d: (i, d))]
@@ -150,7 +153,7 @@ def outer_supported(rows, num_inner, d, f):
   return rows == 16 and num_inner % 16 == 0 and d % 4 == 0 and f & (f - 1) == 0 and 16 <= f <= 128
 
 
-@functools.partial(jax.jit, static_argnames=("block_b", "block_d", "num_warps", "num_stages"))
+@layered.jit(static_argnames=("block_b", "block_d", "num_warps", "num_stages"))
 def opm_outer(left, right, w, *, block_b=32, block_d=4, num_warps=4, num_stages=2):
   """left [16, B, C]; right [16, D, E]; w [C*E, F] -> [B, D, F], left's dtype.
 

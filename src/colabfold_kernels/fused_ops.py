@@ -127,19 +127,21 @@ def _mgpu_attn():
     return None
 
 
-def _mosaic_or_triton(p, bias, kmask, gate_bias=None, p8=None, *, sm_scale, column=False, out_dtype=None, trim=False):
+def _mosaic_or_triton(p, bias, kmask, gate_bias=None, p8=None, *, sm_scale, column=False, out_dtype=None, trim=False,
+                      seq_minor=False, bias_ready=False):
   """The Mosaic GPU kernel where it runs, else Triton's. p8 holds the e4m3 slots fp8_attention chose for that kernel."""
   from colabfold_kernels import packed_attn as pa
   # without a bias Triton's kernel is the faster one at an MSA's depth: Mosaic GPU's overlaps the bias it no longer
   # reads; e4m3 slots fp8_attention_slots chose for Mosaic GPU stay there, on a zero bias
-  s = p.shape[0 if column else 1]
-  if (bias is not None or p8 is not None) and _mosaic_runs(p.shape[-1], p.dtype, s):
+  s = p.shape[3 if seq_minor else 0 if column else 1]
+  if not seq_minor and (bias is not None or p8 is not None) and _mosaic_runs(p.shape[-1], p.dtype, s):
+    kmask = pa.split_kmask(kmask)[0]
     if bias is None:
       import jax.numpy as jnp
       bias = jnp.zeros((p.shape[3], s, s), p.dtype)
     return _mgpu_attn().packed_attention(p, bias, kmask, gate_bias, p8, sm_scale=sm_scale, column=column, trim=trim)
   return pa.packed_attention(p, bias, kmask, gate_bias, p8, sm_scale=sm_scale, column=column, out_dtype=out_dtype,
-                             trim=trim)
+                             trim=trim, seq_minor=seq_minor, bias_ready=bias_ready)
 
 
 def half_attention(global_config):
@@ -177,8 +179,22 @@ def packed_attention(global_config, dtype, key_dim, value_dim):
     return None
   fwd = _mosaic_or_triton if global_config.get('mosaic_gpu', True) else pa.packed_attention
   # a half-softmax p comes in f16; the output stays in the model's dtype
-  call = differentiable_via(fwd, ref, nondiff=('sm_scale', 'column', 'out_dtype', 'trim'))
+  call = differentiable_via(fwd, ref, nondiff=('sm_scale', 'column', 'out_dtype', 'trim', 'seq_minor', 'bias_ready'))
   return functools.partial(call, out_dtype=dtype, trim=global_config.get('trim_padding', False))
+
+
+def gated_values(global_config, dtype, rows, num_channel, num_out):
+  """-> f(x, None, None, wv, None, wg, bg, *, mode='gated', out_dtype) or None: (x @ wv) * sigmoid(x @ wg + bg) for a
+  few rows x [M, a] already normed - a single sequence's MSA column attention, whose softmax over one key is 1
+  (small.ln_linear)."""
+  if not _pallas_half(global_config, dtype):
+    return None
+  from colabfold_kernels import small
+  from colabfold_kernels.grads import differentiable_via
+  if not small.supported(rows, num_channel, num_out):
+    return None
+  return functools.partial(differentiable_via(small.ln_linear, small.ref_ln_linear, nondiff=('mode', 'eps', 'out_dtype')),
+                           mode='gated')
 
 
 def transition(global_config, dtype, num_channel, num_intermediate):
@@ -201,6 +217,33 @@ def transition(global_config, dtype, num_channel, num_intermediate):
   return differentiable_via(t.fused_transition, t.ref_transition, nondiff=('eps', 'add_input'))
 
 
+def transition_ln(global_config, dtype, num_channel, num_intermediate, rows):
+  """-> f(x, ln_scale, ln_offset, w1, b1, w2, b2, next_scale, next_offset, keep=None, *, eps, ln_dtype) ->
+  (x + transition(x), LN(that)) or None: the transition emitting the next module's LayerNorm, where its own kernel
+  runs (transition.emits_ln: AF2's MSA transition on the A100 without colabfold_cuda_kernels)."""
+  if not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None:
+    return None
+  from colabfold_kernels import transition as t
+  from colabfold_kernels.grads import differentiable_via
+  if not (t.supported(num_channel, num_intermediate) and t.emits_ln(num_channel, num_intermediate, rows, (dtype,))):
+    return None
+  return differentiable_via(t.fused_transition_ln, t.ref_transition_ln, nondiff=('eps', 'ln_dtype'))
+
+
+def split_transition(global_config, dtype, num_channel, num_intermediate, rows):
+  """-> (f(x, y, w1, b1, w2, b2, keep=None, *, eps), f_ln(x, y, w1, b1, w2, b2, next_scale, next_offset, keep=None, *,
+  eps, ln_dtype)) or None: the transition on y = LN(x) the module before emitted, and that emitting the next module's
+  LayerNorm, where they are the forms to run (transition.split_supported)."""
+  if not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None:
+    return None
+  from colabfold_kernels import transition as t
+  from colabfold_kernels.grads import differentiable_via
+  if not t.split_supported(num_channel, num_intermediate, rows, (dtype,)):
+    return None
+  return (differentiable_via(t.split_transition, t.ref_split_transition, nondiff=('eps',)),
+          differentiable_via(t.split_transition_ln, t.ref_split_transition_ln, nondiff=('eps', 'ln_dtype')))
+
+
 def glu_transition(global_config, dtype, num_channel, num_intermediate):
   """-> f(x, ln_scale, ln_offset, wa, wb, wo, keep=None, *, eps, add_input) or None: AF3's whole swish-GLU transition."""
   if not _pallas_half(global_config, dtype):
@@ -221,8 +264,15 @@ def trimul_epilogue(global_config, dtype):
   return differentiable_via(tri_mul.trimul_epilogue, tri_mul.ref_trimul_epilogue, nondiff=('eps',))
 
 
-def trimul_epilogue_ln(global_config, dtype):
-  """-> f(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, *, eps, add_input) or None."""
+def _tanh_gate(tanh_gate):
+  """tri_mul's tanh_gate, where it was measured: the A100 (ln_gated_dual_proj 3.5% at 528 tokens, the epilogue 1%)."""
+  from colabfold_kernels.device import compute_capability
+  return bool(tanh_gate) and compute_capability() == 80
+
+
+def trimul_epilogue_ln(global_config, dtype, tanh_gate=False):
+  """-> f(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, *, eps, add_input) or None.
+  tanh_gate: the caller's gate takes transition.tanh_sigmoid's error (AF2's)."""
   cc = _legacy_half(global_config, dtype)
   if cc is not None:
     from colabfold_kernels.grads import differentiable_via
@@ -235,11 +285,13 @@ def trimul_epilogue_ln(global_config, dtype):
     return None
   from colabfold_kernels.grads import differentiable_via
   from colabfold_kernels import tri_mul
-  return differentiable_via(tri_mul.trimul_epilogue_ln, tri_mul.ref_trimul_epilogue_ln, nondiff=('eps', 'add_input'))
+  fn = functools.partial(tri_mul.trimul_epilogue_ln, tanh_gate=True) if _tanh_gate(tanh_gate) else tri_mul.trimul_epilogue_ln
+  return differentiable_via(fn, tri_mul.ref_trimul_epilogue_ln, nondiff=('eps', 'add_input'))
 
 
-def ln_gated_dual_proj(global_config, dtype, num_channel, num_intermediate):
-  """-> f(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps) -> (left, right) channel major, or None."""
+def ln_gated_dual_proj(global_config, dtype, num_channel, num_intermediate, tanh_gate=False):
+  """-> f(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps) -> (left, right) channel major, or None.
+  tanh_gate: the caller's gate takes transition.tanh_sigmoid's error (AF2's)."""
   cc = _legacy_half(global_config, dtype)
   if cc is not None:
     from colabfold_kernels.grads import differentiable_via
@@ -260,7 +312,8 @@ def ln_gated_dual_proj(global_config, dtype, num_channel, num_intermediate):
           or tri_mul.stream_supported(num_channel, num_intermediate, widest=256)
           or tri_mul.tiled_supported(num_channel, num_intermediate)):
     return None
-  return differentiable_via(tri_mul.ln_gated_dual_proj, tri_mul.ref_ln_gdp, nondiff=('eps',))
+  fn = functools.partial(tri_mul.ln_gated_dual_proj, tanh_gate=True) if _tanh_gate(tanh_gate) else tri_mul.ln_gated_dual_proj
+  return differentiable_via(fn, tri_mul.ref_ln_gdp, nondiff=('eps',))
 
 
 def fp8_contraction(global_config, dtype, num_channel, num_intermediate, num_res):
@@ -338,12 +391,47 @@ def ln_projection(global_config, dtype, num_channel, num_output=None):
   if not pa.ln_projection_supported(num_channel, num_output):
     return None
   call = differentiable_via(pa.ln_projection, pa.ref_ln_projection,
-                            nondiff=('eps', 'f8_slots', 'f8_scales', 'p_dtype', 'slab'))
+                            nondiff=('eps', 'f8_slots', 'f8_scales', 'p_dtype', 'slab', 'seq_minor', 'bias_rows'))
   # the packed slots in f16 for the half softmax packed_attention then runs (half_attention); the bias stays in dtype
   if num_output is not None and half_attention(global_config):
     import jax.numpy as jnp
     return functools.partial(call, p_dtype=jnp.float16)
   return call
+
+
+def transposed_columns(global_config, dtype, n):
+  """-> the slab (packed_attn.transposed_slab) with which ln_projection and output_projection make column attention
+  over a square [n, n] pair row attention over a transposed projection, or None where that is not the faster form."""
+  if not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None or not half_attention(global_config):
+    return None
+  from colabfold_kernels import packed_attn as pa
+  return pa.transposed_slab(n) if pa.transposed_columns() else None
+
+
+def seq_minor_layout(global_config, dtype, s):
+  """Whether the triangle attention over s tokens takes ln_projection's and packed_attention's seq_minor layout
+  (packed_attn.seq_minor_layout: Pallas's half softmax on the A100)."""
+  if not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None or not half_attention(global_config):
+    return False
+  if global_config.get('mosaic_gpu', True) and _mosaic_runs(32, dtype, s):
+    return False
+  from colabfold_kernels import packed_attn as pa
+  return pa.seq_minor_layout(s)
+
+
+def attention_bias_stride(global_config, dtype, s, batches, head_dim, seq_minor=False, width=None):
+  """-> the stride at which ln_projection writes an attention over s keys its bias ready (its bias_rows, with
+  packed_attention's bias_ready), or None where the attention takes the plain bias: Pallas's half softmax on the A100,
+  for the batches CckAttention does not take (it reads the plain bias as it is)."""
+  if not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None or not half_attention(global_config):
+    return None
+  from colabfold_kernels.device import compute_capability, is_rocm
+  if is_rocm() or compute_capability() != 80:
+    return None
+  if global_config.get('mosaic_gpu', True) and _mosaic_runs(32, dtype, s):
+    return None
+  from colabfold_kernels import packed_attn as pa
+  return None if pa.takes_cuda(batches, head_dim, seq_minor, width, s) else pa.bias_stride(s)
 
 
 def output_projection(global_config, dtype, num_input, num_output):
@@ -364,6 +452,18 @@ def output_projection(global_config, dtype, num_input, num_output):
   if not pa.output_projection_supported(num_input, num_output):
     return None
   return differentiable_via(pa.output_projection, pa.ref_output_projection, nondiff=('slab',))
+
+
+def output_projection_ln(global_config, dtype, num_input, num_output):
+  """-> f(o, w, b, residual, ln_scale, ln_offset, keep=None, *, eps, ln_dtype) -> (out, LN(out)) or None: the output
+  projection emitting the next module's LayerNorm (Pallas on CUDA, from sm_80)."""
+  if not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None:
+    return None
+  from colabfold_kernels.grads import differentiable_via
+  from colabfold_kernels import packed_attn as pa
+  if not pa.output_projection_supported(num_input, num_output):
+    return None
+  return differentiable_via(pa.output_projection_ln, pa.ref_output_projection_ln, nondiff=('eps', 'ln_dtype'))
 
 
 def opm_update(global_config, dtype, num_inner, num_output):
@@ -426,8 +526,9 @@ def layer_norm(global_config, dtype):
     va = _volta()
     if va.ops_available(cc):
       return differentiable_layer_norm(va.volta_layer_norm)
+  # f16 too where no legacy kernel took it (AF2's recycled pair comes back f16: without, it is upcast whole first)
   if (global_config.get('kernel_backend', 'pallas') == 'pallas'
-      and dtype in (jnp.bfloat16, jnp.float32)):
+      and dtype in (jnp.bfloat16, jnp.float32, jnp.float16)):
     from colabfold_kernels.tri_mul import pallas_layer_norm
     return differentiable_layer_norm(pallas_layer_norm)
   return None
