@@ -420,7 +420,9 @@ def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5
   if small and chunk is None and block_m == 64:
     # a small pair on the A100 (under 16,384 rows): the plain kernel, its LayerNorm in the kernel - the persistent one
     # needs the LN folded into its weights first, a launch a call that costs more than it saves there
-    block_m = 32
+    # ...in 64-row blocks on 8 warps: the card is idle there and a call is a warp's chain (16.1 -> 14.8 us at 68
+    # residues; 32 x 8 19.2, 64 x 16 26.1, 128 x 8 21.6, 64 x 4 16.4, 16 x 4 24.8)
+    block_m, num_warps = 64, 8
   if (chunk is None and not fp8 and (x.ndim == 2 or not transpose and pad == 1) and _persistent_supported(K, ci)
       and not small):
     left, right = _ln_gdp_persistent(x.reshape(-1, K), ln_scale, ln_offset, wp, bp, wg, bg, mask.reshape(-1), eps=eps,
@@ -601,6 +603,10 @@ def _epilogue(x_cm, act, params, extra, dtype, *, eps, block_m, num_warps, num_s
     # the output columns in two halves a 160-register cap holds, and more warps stay resident - 136 / 528 / 1,048
     # tokens 0.041 -> 0.037, 0.332 -> 0.314, 1.21 -> 1.15 ms, 264 level (0.100)
     stream, chunk, num_stages, maxnreg = True, 64, 1, 160
+    if m < 8_192:
+      # ...and a small pair (to 88 residues: the card idle, a call a warp's chain; at 96 it loses, 64.0 -> 66.7 ms a fold): the whole tile's columns on 8 warps, uncapped -
+      # 12.6 -> 12.2 us at 68 residues (64-column chunks on 8 warps 15.1, 32-column 17.3)
+      num_warps, chunk, maxnreg = 8, 128, None
   elif stream:
     (block_m, num_warps, chunk), num_stages = _STREAM, 1
     # Triton on NVIDIA stages ~5 bytes a row and channel in shared memory (64 rows x 512: 160 KB): rows to fit the card
