@@ -420,9 +420,13 @@ def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5
   if small and chunk is None and block_m == 64:
     # a small pair on the A100 (under 16,384 rows): the plain kernel, its LayerNorm in the kernel - the persistent one
     # needs the LN folded into its weights first, a launch a call that costs more than it saves there
-    # ...in 64-row blocks on 8 warps: the card is idle there and a call is a warp's chain (16.1 -> 14.8 us at 68
-    # residues; 32 x 8 19.2, 64 x 16 26.1, 128 x 8 21.6, 64 x 4 16.4, 16 x 4 24.8)
-    block_m, num_warps = 64, 8
+    block_m = 32
+    if K == ci == 128 and x.size // K < 8192:
+      # ...and under 8,192 rows at 128 channels, 64-row blocks on 8 warps: the card is idle there and a call is a
+      # warp's chain (16.1 -> 14.8 us at 68 residues; 32 x 8 19.2, 64 x 16 26.1, 128 x 8 21.6, 64 x 4 16.4, 16 x 4
+      # 24.8). Not measured past 8,192 rows (reached when the weights are not a registered stack's) or at 64 channels
+      # (the template stack): those keep 32 x 4
+      block_m, num_warps = 64, 8
   if (chunk is None and not fp8 and (x.ndim == 2 or not transpose and pad == 1) and _persistent_supported(K, ci)
       and not small):
     left, right = _ln_gdp_persistent(x.reshape(-1, K), ln_scale, ln_offset, wp, bp, wg, bg, mask.reshape(-1), eps=eps,
