@@ -73,7 +73,7 @@ for M, C, F in ((4096, 128, 4), (777, 64, 4), (1000, 256, 4), (300, 64, 2), (1, 
           lambda *a, add=add: ref_transition(*a, add_input=add), args, list(range(7)))
 
 # AF3's swish-GLU transition, with OpenFold3's row mask and the residual
-for M, C in ((4096, 128), (777, 64), (1, 128), (127, 128), (64, 64), (777, 256), (127, 512)):
+for M, C in ((4096, 128), (777, 64), (1, 128), (127, 128), (64, 64), (777, 256), (127, 512), (777, 448)):
   glu = fused_ops.glu_transition(gc, dt, C, 4 * C)
   args = (f(M, C), 1 + f32(C, s=.1), f32(C, s=.1), f(C, 4 * C, s=C ** -.5), f(C, 4 * C, s=C ** -.5),
           f(4 * C, C, s=(4 * C) ** -.5))

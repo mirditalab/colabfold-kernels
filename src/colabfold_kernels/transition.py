@@ -187,14 +187,66 @@ def _glu_kernel(x_ref, s_ref, o_ref_ln, wa_ref, wb_ref, wo_ref, *refs, eps, m, b
   unless_padding(keep_ref, rows, compute, padding)
 
 
+def _glu_tiled_runs(c, hdim):
+  # past 256 channels (swept on sm_120; gfx1201 3.8-5x XLA, level with the fused kernel at 512)
+  return 256 < c <= 512 and c % 32 == 0 and hdim % 128 == 0
+
+
 def glu_supported(c, hdim):
-  return c & (c - 1) == 0 and 16 <= c <= 512 and hdim % 64 == 0
+  return _glu_tiled_runs(c, hdim) or (c & (c - 1) == 0 and 16 <= c <= 512 and hdim % 64 == 0)
+
+
+def _glu_up_kernel(x_ref, st_ref, wa_ref, wb_ref, fa_ref, fb_ref, *refs, activation, m, k, block_m, block_n,
+                   block_k):
+  # activation(LN(x) wa) * LN(x) wb for a (rows, hidden columns) tile, the LN folded (tri_mul._folded_gemms)
+  from colabfold_kernels.tri_mul import _folded_gemms
+  keep_ref, h_ref = refs if len(refs) == 2 else (None,) + refs
+  i, j = pl.program_id(0), pl.program_id(1)
+  span = pl.ds(pl.multiple_of(i * block_m, block_m), block_m)
+  rows = i * block_m + jnp.arange(block_m) < m
+  cols = pl.ds(pl.multiple_of(j * block_n, block_n), block_n)
+
+  def compute():
+    a, b = _folded_gemms(x_ref, st_ref, wa_ref, wb_ref, fa_ref, fb_ref, span, rows, cols, k, block_k)
+    h = fast(activation)(a) * b
+    if keep_ref is not None:  # keep scales the hidden rows, so the second projection is a bare GEMM
+      h = h * jnp.maximum(plgpu.load(keep_ref.at[span], mask=rows, other=0.0).astype(jnp.float32), 0.0)[:, None]
+    plgpu.store(h_ref.at[span, cols], h.astype(h_ref.dtype), mask=rows[:, None])
+
+  # a padding block's hidden rows are zeros, which the second projection reads
+  zeros = lambda: plgpu.store(h_ref.at[span, cols], jnp.zeros((block_m, block_n), h_ref.dtype), mask=rows[:, None])
+  unless_padding(None if keep_ref is None else keep_ref.at[span], rows, compute, zeros)
+
+
+# (block_m, block_n, block_k, warps, stages) of _glu_up_kernel, swept on sm_120 at 832 tokens and 512 channels
+_GLU_TILES = (64, 128, 32, 4, 3)
+
+
+def _glu_tiled(x, ln_scale, ln_offset, wa, wb, wo, keep, *, eps, add_input, activation, tiles):
+  """Wide channels: the LN and GLU in a tiled kernel, the hidden [M, H] through HBM to cuBLAS's second projection. The
+  fused kernel's [block_m, C] accumulator leaves it one pipeline stage and 32 rows at 512 channels, 3x slower than XLA;
+  a Pallas second projection lost to cuBLAS's at every width (512: 20.0 against 16.4 ms at 832 tokens)."""
+  from colabfold_kernels.tri_mul import _fold, _row_stats
+  bm, bn, bk, warps, stages = tiles
+  c, hdim = x.shape[-1], wa.shape[1]
+  xf = x.reshape(-1, c)
+  m = xf.shape[0]
+  zero = jnp.zeros((hdim,), jnp.float32)
+  (wa_s, fa), (wb_s, fb) = _fold(wa, ln_scale, ln_offset, zero, x.dtype), _fold(wb, ln_scale, ln_offset, zero, x.dtype)
+  h = pl.pallas_call(
+      functools.partial(_glu_up_kernel, activation=activation, m=m, k=c, block_m=bm, block_n=bn, block_k=bk),
+      grid=(pl.cdiv(m, bm), hdim // bn), out_shape=jax.ShapeDtypeStruct((m, hdim), x.dtype),
+      compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=stages), name="glu_transition_up",
+  )(xf, _row_stats(xf, 1, eps), wa_s, wb_s, fa, fb, *([] if keep is None else [keep.reshape(m)]))
+  # in x's dtype with the residual added after, as the unfused transition rounds: XLA folds the add into the GEMM
+  out = jnp.dot(h, wo.astype(x.dtype))
+  return (xf + out if add_input else out).reshape(x.shape)
 
 
 @functools.partial(jax.jit, static_argnames=("eps", "add_input", "activation", "block_m", "chunk", "num_warps",
-                                             "num_stages"))
+                                             "num_stages", "tiles"))
 def fused_glu_transition(x, ln_scale, ln_offset, wa, wb, wo, keep=None, *, eps=1e-5, add_input=False,
-                         activation=jax.nn.swish, block_m=None, chunk=32, num_warps=None, num_stages=None):
+                         activation=jax.nn.swish, block_m=None, chunk=32, num_warps=None, num_stages=None, tiles=None):
   """AF3's transition: LN(x) -> activation(. @ wa) * (. @ wb) -> @ wo, no biases; x [..., C], wa/wb [C, H], wo [H, C].
 
   keep [...] scales each output row (OpenFold3's output mask); add_input returns x + that from the tile already loaded.
@@ -203,6 +255,9 @@ def fused_glu_transition(x, ln_scale, ln_offset, wa, wb, wo, keep=None, *, eps=1
   """
   c, hdim = x.shape[-1], wa.shape[1]
   assert glu_supported(c, hdim), (c, hdim)
+  if _glu_tiled_runs(c, hdim):
+    return _glu_tiled(x, ln_scale, ln_offset, wa, wb, wo, keep, eps=eps, add_input=add_input, activation=activation,
+                      tiles=tiles or _GLU_TILES)
   # swept on sm_120 at 832 tokens: 128 channels 1.00 ms vs 2.06 unfused, 64 channels 0.20 vs 0.71;
   # ROCm takes the AF2 transition's tiles, three 128-channel stages would not fit gfx1151's 64 KB
   wide = c >= 128 and not is_rocm()
