@@ -83,6 +83,10 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
         and block_q is None and block_k is None and num_warps is None and maxnreg is None and num_stages is None
         and compute_capability() in HBM_CC and nb >= 32 and s < 512):
     block_q, block_k, num_warps, num_stages = 64, 32, 2, 2
+  # bf16 on the H100 (the AF3 family): 64 x 64 on 4 warps, 3 stages, 7-22% over the default at the triangle and MSA shapes
+  elif (not half and kv is None and not rocm and block_q is None and block_k is None and num_warps is None
+        and num_stages is None and compute_capability() == 90):
+    block_q, block_k, num_warps, num_stages = 64, 64, 4, 3
   num_warps = num_warps or 4
   # swept on sm_120 at the triangle and MSA shapes: 12-17% over block_q=64; half on the A100: rows 64 x 64, 1.2-1.4x
   # over 128 x 32 (fewer registers, more warps a scheduler), columns as they were when biased, 128 x 64 when unbiased
