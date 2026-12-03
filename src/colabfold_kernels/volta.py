@@ -202,7 +202,9 @@ def volta_packed_attention(p, bias, kmask, gate_bias=None, *, sm_scale, column=F
                            block_q=64, block_k=32, trim=False):
     """packed_attn.packed_attention for sm_70/75: p [X, Y, G, H, D] read in place, out [X, Y, H, D].
 
-    trim: packed_attn.packed_attention's."""
+    trim: packed_attn.packed_attention's; kmask may be its (kmask, key_lead[, key_limits])."""
+    from colabfold_kernels.packed_attn import split_kmask
+    kmask = split_kmask(kmask)[0]
     X, Y, _, H, D = p.shape
     if cc >= 75 and D == 64 and (block_q, block_k) == (64, 32):
         block_k = 64    # the mma kernel has no (64, 64, 32) instantiation

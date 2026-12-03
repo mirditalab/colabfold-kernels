@@ -127,17 +127,17 @@ def _via_fwd(fwd, ref, static, *args):
 
 
 def _via_bwd(fwd, ref, static, args, dy):
-  diff = [i for i, a in enumerate(args)
-          if a is not None and jnp.issubdtype(jnp.asarray(a).dtype, jnp.inexact)]
+  # over the arguments' leaves: an argument may be a tuple (packed_attention's (kmask, key_lead))
+  leaves, tree = jax.tree.flatten(args)
+  diff = [i for i, a in enumerate(leaves) if jnp.issubdtype(jnp.asarray(a).dtype, jnp.inexact)]
   def f(*xs):
-    full = list(args)
+    full = list(leaves)
     for i, x in zip(diff, xs):
       full[i] = x
-    return jax.tree.map(lambda o, d: o.astype(d.dtype), ref(*full, **dict(static)), dy)
-  _, vjp = jax.vjp(f, *[args[i] for i in diff])
+    return jax.tree.map(lambda o, d: o.astype(d.dtype), ref(*jax.tree.unflatten(tree, full), **dict(static)), dy)
+  _, vjp = jax.vjp(f, *[leaves[i] for i in diff])
   grads = dict(zip(diff, vjp(dy)))
-  return tuple(None if a is None else grads[i] if i in grads else _zero_like_cotangent(a)
-               for i, a in enumerate(args))
+  return jax.tree.unflatten(tree, [grads[i] if i in grads else _zero_like_cotangent(a) for i, a in enumerate(leaves)])
 
 
 _via.defvjp(_via_fwd, _via_bwd)
