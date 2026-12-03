@@ -22,13 +22,15 @@ from colabfold_kernels.tri_mul import pallas_layer_norm
 from colabfold_kernels import layered, regcap
 
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
+SLOT_LOOP = True
+GEMM_KEEP = True
 
 
 @layered.jit(static_argnames=(
     "sm_scale", "column", "block_q", "block_k", "num_warps", "num_stages", "half", "out_dtype", "group", "trim",
     "maxnreg", "bias_ready"))
 def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, column=False, block_q=None,
-                     block_k=None, num_warps=4, num_stages=None, half=None, out_dtype=None, group=None, trim=False,
+                     block_k=None, num_warps=None, num_stages=None, half=None, out_dtype=None, group=None, trim=False,
                      maxnreg=None, bias_ready=False):
   """p [X, Y, G, H, D] (G = 3, or 4 with a gate); bias [H, Sq, Sk] or None; kmask [batch, Sk] bool;
   gate_bias [H, D] when G == 4. Rows: batch X, sequence Y; column: batch Y, sequence X.
@@ -52,14 +54,48 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   chunks = _chunks(D)
   dk = chunks[-1][0] + chunks[-1][1]
   biased = bias is not None
+  # the A100's triangle attention (4 heads of 32, f16, biased): Triton's own register choice for 64 queries on 2 warps
+  # halves the warps an SM holds; capped (regcap) that form wins for rows and short columns, longer columns cap at 96
+  if (half and biased and gate_bias is not None and kv is None and not rocm and H * D == 128 and D == 32
+      and block_q is None and block_k is None and num_warps is None and maxnreg is None
+      and compute_capability() == 80):
+    if not column or s < 192:
+      # (32 queries below 128 tokens; rows hold at 96 from 192 tokens)
+      block_q, block_k, num_warps, maxnreg = 32 if s < 128 else 64, 32, 2, 112 if column or s < 192 else 96
+      # rows from 256 tokens take 128 queries on 4 warps: capped at 128 with no query left over, else at 96 from 512
+      if not column and s >= 256 and s % 128 == 0:
+        block_q, num_warps, maxnreg = 128, 4, 128
+      elif not column and s >= 512:
+        block_q, num_warps, maxnreg = 128, 4, 96
+    else:
+      maxnreg = 128 if s % 128 == 0 else 96  # (128 with no query left over)
+  # AF2's MSA attention on the A100 (8 heads of 32, f16), capped the same way: rows (biased) from 64 MSA rows, columns
+  # (unbiased) on 128 queries x 32 keys for 256..768 MSA rows
+  elif (half and gate_bias is not None and kv is None and not rocm and H * D == 256 and D == 32
+        and block_q is None and block_k is None and num_warps is None and maxnreg is None
+        and compute_capability() == 80):
+    if biased and not column and nb >= 64:
+      block_q, block_k, num_warps, maxnreg = 64, 32, 2, 128
+    elif not biased and column and 256 <= s <= 768:
+      block_q, block_k, num_warps, maxnreg = 128, 32, 4, 96
+  # and the extra MSA stack's rows (8 heads of 8, f16, biased): 64 x 32 on 2 warps, two stages, below 512 tokens
+  elif (half and biased and gate_bias is not None and kv is None and not rocm and H * D == 64 and D == 8 and not column
+        and block_q is None and block_k is None and num_warps is None and maxnreg is None and num_stages is None
+        and compute_capability() == 80 and nb >= 32 and s < 512):
+    block_q, block_k, num_warps, num_stages = 64, 32, 2, 2
+  num_warps = num_warps or 4
   # swept on sm_120 at the triangle and MSA shapes: 12-17% over block_q=64; half on the A100: rows 64 x 64, 1.2-1.4x
   # over 128 x 32 (fewer registers, more warps a scheduler), columns as they were when biased, 128 x 64 when unbiased
   # ROCm, swept for both softmaxes, rows and columns: 128 x 64 and one stage
   block_q = block_q or (128 if rocm else 64 if half and not column else 128)
-  block_k = block_k or (64 if rocm or (half and (not column or not biased)) else _pow2_tile(min(32, D)))
+  # the A100's half rows 256 wide (8 heads of 32, AF2's MSA): 32-key blocks
+  a100_wide_rows = half and not column and not rocm and H * D >= 256 and compute_capability() == 80
+  block_k = block_k or (32 if a100_wide_rows else 64 if rocm or (half and (not column or not biased))
+                        else _pow2_tile(min(32, D)))
   fp8 = kv is not None
   assert not fp8 or fp8_supported(D, block_k), (D, block_k)
-  num_stages = num_stages or (1 if rocm else 3 if column else 2)
+  # the A100's half rows: 3 stages
+  num_stages = num_stages or (1 if rocm else 3 if column or (half and compute_capability() == 80 and s > 128) else 2)
   # CUDA runs the grid's first axis fastest. grid (q_block, head, batch) sweeps every head's q blocks for one batch, so
   # each batch reads the whole bias; group G: (G batches x q_block, head, batch group), a q block's G batches adjacent
   # (one bias tile read for G) and a group's K/V in L2 across its q blocks
@@ -250,7 +286,7 @@ def ln_projection_supported(a, n=None):
 
 
 def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, heads, f8_slots, f8_scales, keep, slab,
-                    bias_dot, bias_rows=None):
+                    bias_dot, slab_loop=False, columns=128, bias_rows=None):
   # refs: w [slots, a, n] if slots, wb [a, heads padded] (bias_dot) or [heads, a] if heads, keep [block_m] if keep, then
   # the outputs in the same order, the e4m3 one last
   refs = list(refs)
@@ -277,8 +313,19 @@ def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, hea
     half = [g for g in range(slots) if g not in f8_slots]
     n = w_ref.shape[2] if slots else 0
     # a slot past 128 columns as several dots on the same normed tile: a whole one would outgrow shared memory
-    chunk = min(n, 128)
-    for g in range(slots):
+    chunk = min(n, columns)
+    loop = slots and not f8_slots and slab_loop
+    if loop:
+      # the slots as a loop, not unrolled: one slot's accumulator live at a time (the unrolled form spills on the A100)
+      def body(g, carry):
+        for c0 in range(0, n, chunk):
+          out = _dot(y, w_ref[g, :, pl.ds(c0, chunk)])
+          plgpu.store(p_ref.at[:, pl.ds(pl.multiple_of(g * n + c0, chunk), chunk)], out.astype(p_ref.dtype),
+                      mask=rows[:, None])
+        return carry
+
+      jax.lax.fori_loop(0, slots, body, 0)
+    for g in range(0 if loop else slots):
       for c0 in range(0, n, chunk):
         out = _dot(y, w_ref[g, :, pl.ds(c0, chunk)])
         if g in f8_slots:
@@ -313,10 +360,10 @@ def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, hea
 
 
 @layered.jit(static_argnames=("eps", "block_m", "num_warps", "num_stages", "f8_slots", "f8_scales",
-                                             "p_dtype", "slab", "bias_rows"))
+                                             "p_dtype", "slab", "columns", "maxnreg", "bias_rows"))
 def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None, *, eps=1e-5, block_m=None,
                   num_warps=None, num_stages=None, f8_slots=(), f8_scales=None, p_dtype=None, slab=None,
-                  bias_rows=None):
+                  columns=None, maxnreg=None, bias_rows=None):
   """LN(x) projected by each slot of w and by wb, from one read of x [M, a].
 
   w [G, a, n] gives p [M, G*n], the packed projection; wb [a, h] gives the bias channel-major [h, M].
@@ -337,7 +384,9 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
     # the A100 GEMM path below has no row map: the slab's rows gathered first
     x, slab = slab_rows(x, start, slab), None
   m = x.shape[0] if slab is None else slab[0]
-  if (cc == 80 and a == 256 and w is not None and wb is None and not f8_slots and keep is None
+  # keep only promises zeros in row blocks it leaves out entirely, and LN-projected padding rows are masked downstream
+  # by every caller: the GEMM path takes keep too
+  if (cc == 80 and a == 256 and w is not None and wb is None and not f8_slots and (keep is None or GEMM_KEEP)
       and block_m is None and num_warps is None and num_stages is None):
     # on an A100 at 256 channels, 32-row blocks stream 512 KB of weights each (2.16 GB at 512x264); writing the
     # normed rows directly in p_dtype (f16 for half_attention) lets cuBLAS run one native GEMM with no conversion pass
@@ -353,8 +402,25 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   # swept on the L40S at the triangle attention's 4 x 128 outputs: 30% over 64 rows x 4 warps; on the A100 128 x 8 is
   # 1.15-2.08x over 64 x 4 up to 128 channels, 32 x 4 1.15x at 256 (where 64 x 4 is 2.4x slower); on sm_120 at 128 channels
   # 64 x 8 is 1.39x over 32 x 8 at 1,024 tokens (1.45 -> 1.04 ms) and 1.37x at 512 (weights re-read from L2 per block)
+  columns_, maxnreg_ = columns, maxnreg
+  columns, maxnreg = 128, None
   if block_m is None or num_warps is None:
-    if cc == 80 and a <= 128:
+    if cc == 80 and a <= 128 and m < 16_384 and w is not None and not f8_slots:
+      # a small pair (under 16,384 rows): 64-row blocks on 8 warps fill more of the GPU
+      m_, w_ = 64, 8
+    elif cc == 80 and a <= 128 and m < 16_384 and w is None:
+      # the bias heads alone (the MSA row attention's pair bias) of a small pair: 32 x 4
+      m_, w_ = 32, 4
+    elif cc == 80 and a <= 128 and m < 131_072 and w is not None and not f8_slots:
+      # a mid-sized pair (264^2): 64 x 8 with the slot loop
+      m_, w_ = 64, 8
+    elif cc == 80 and a <= 128 and SLOT_LOOP and w is not None and not f8_slots:
+      # the slot loop holds one slot's accumulator: 128 x 4 at the triangle attention's 4 x 128
+      m_, w_ = 128, 4
+      # and up to 500,000 rows a slot's columns 32 at a time under a 160-register cap
+      if m < 500_000 and block_m is None and num_warps is None:
+        columns, maxnreg = 32, 160
+    elif cc == 80 and a <= 128:
       m_, w_ = 128, 8
     elif cc == 80:
       m_, w_ = 32, 4
@@ -363,7 +429,10 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
     else:
       m_, w_ = 32, 8
     block_m, num_warps = block_m or m_, num_warps or w_
-  num_stages = num_stages or (1 if cc == 80 and a <= 128 else 2)
+  if columns_ is not None:
+    columns, maxnreg = columns_, maxnreg_
+  # the A100 to 128 channels: two stages with these tiles (three for a small pair), keep's branch included
+  num_stages = num_stages or (3 if cc == 80 and a <= 128 and w is not None and m < 8192 else 2)
   slots = 0 if w is None else w.shape[0]
   heads = 0 if wb is None else wb.shape[1]
   vec = pl.BlockSpec((a,), lambda i: (0,))
@@ -401,13 +470,15 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   out = layered.pallas_call(
       functools.partial(_ln_proj_kernel, eps=eps, m=m, block_m=block_m, slots=slots, heads=heads,
                         f8_slots=f8_slots, f8_scales=f8_scales, keep=keep is not None, bias_dot=bias_dot,
-                        slab=None if slab is None else slab[1:], bias_rows=bias_rows),
+                        slab=None if slab is None else slab[1:], slab_loop=SLOT_LOOP and cc == 80 and a <= 128,
+                        columns=columns, bias_rows=bias_rows),
       grid=(pl.cdiv(m, block_m),),
       in_specs=in_specs,
       out_specs=out_specs,
       out_shape=out_shape,
       compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=num_stages),
       name="ln_projection",
+      **regcap.metadata(maxnreg),
       weights=range(1, 3 + bool(slots) + bool(heads)),  # (the LayerNorm, the slots' weights, the bias heads')
   )(x, ln_scale, ln_offset, *args)
   out = list(out)
@@ -495,9 +566,13 @@ def output_projection(o, w, b, residual=None, keep=None, start=None, *, block_m=
   block_k = min(k, 64)
   cc = compute_capability()
   wide_m = cc == 80 and c == 256 and m >= 4096
-  block_m = block_m or (128 if wide_m else 64)
-  num_warps = num_warps or (8 if c > 128 else 4)
-  num_stages = num_stages or (3 if wide_m else 2)
+  # a single-sequence MSA's rows (a few hundred) at 256 channels: 16-row blocks spread them
+  few_m = cc == 80 and c == 256 and m < 1024
+  block_m = block_m or (128 if wide_m else 16 if few_m else 64)
+  # a small pair on the A100 (under 16,384 rows): 8 warps and three stages; mid-sized pairs keep 4 warps and two
+  small_pair = cc == 80 and c == 128 and m < 16_384
+  num_warps = num_warps or (4 if few_m else 8 if c > 128 or small_pair else 4)
+  num_stages = num_stages or (3 if wide_m or small_pair or few_m else 2)
   rows = (pl.BlockSpec((block_m, c), lambda i: (i, 0)) if slab is None
           else pl.BlockSpec(residual.shape, lambda i: (0, 0)))
   extra = [] if residual is None else [residual]

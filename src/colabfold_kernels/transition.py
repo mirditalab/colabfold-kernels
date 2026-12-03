@@ -88,9 +88,10 @@ def ref_ln(xf, scale, offset, eps):
   return (xf - mean) * jax.lax.rsqrt(var + eps) * scale + offset
 
 
-def _kernel(x_ref, s_ref, o_ref_ln, w1_ref, b1_ref, w2_ref, b2_ref, *refs, eps, m, block_m, chunk, add_input,
-            keep=False, next_ln=False):
+def _kernel(x_ref, s_ref, o_ref_ln, w1_ref, b1_ref, w2_ref, b2_ref, *refs, eps, m, block_m, chunk, add_input, acc16=False,
+            keep=False, next_ln=False, reload=False):
   # next_ln: a LayerNorm's scale and offset follow, and a second output takes LN(the output) from the rows in registers
+  # reload (with add_input): the residual read again from the output, x's buffer, at the end, not held in registers
   refs = list(refs)
   keep_ref = refs.pop(0) if keep else None
   ns_ref, no_ref = (refs.pop(0), refs.pop(0)) if next_ln else (None, None)
@@ -106,13 +107,19 @@ def _kernel(x_ref, s_ref, o_ref_ln, w1_ref, b1_ref, w2_ref, b2_ref, *refs, eps, 
     def body(k, acc):
       ks = pl.ds(pl.multiple_of(k * chunk, chunk), chunk)
       h = _dot(y, w1_ref[:, ks]) + b1_ref[ks][None, :].astype(jnp.float32)
+      if acc16:
+        return acc + jnp.dot(jnp.maximum(h, 0.0).astype(jnp.float16), w2_ref[ks, :].astype(jnp.float16),
+                             preferred_element_type=jnp.float16)
       h = jnp.maximum(h, 0.0).astype(w2_ref.dtype)
       return acc + _dot(h, w2_ref[ks, :])
 
-    acc = jnp.zeros((block_m, w2_ref.shape[1]), jnp.float32)
-    acc = jax.lax.fori_loop(0, w1_ref.shape[1] // chunk, body, acc)
+    acc = jnp.zeros((block_m, w2_ref.shape[1]), jnp.float16 if acc16 else jnp.float32)
+    acc = jax.lax.fori_loop(0, w1_ref.shape[1] // chunk, body, acc).astype(jnp.float32)
     out = acc + b2_ref[...][None, :].astype(jnp.float32)
-    if add_input:
+    if add_input and reload:
+      # (through o_ref, the same memory: a second load of x_ref is merged with the first, and the rows stay held)
+      out = out + plgpu.load(o_ref, mask=rows[:, None], other=0.0).astype(jnp.float32)
+    elif add_input:
       out = out + x
     rounded = out.astype(o_ref.dtype)
     plgpu.store(o_ref, rounded, mask=rows[:, None])
@@ -157,19 +164,19 @@ def ref_transition_ln(x, ln_scale, ln_offset, w1, b1, w2, b2, next_scale, next_o
 
 
 def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1e-5, add_input=False, block_m=None,
-                     chunk=None, num_warps=None, num_stages=None, next_ln=None):
+                     chunk=None, num_warps=None, num_stages=None, acc16=None, next_ln=None):
   """fused_transition's jitted body takes next_ln's arrays apart from its static dtype."""
   if next_ln is None:
     return _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep, eps=eps, add_input=add_input,
-                             block_m=block_m, chunk=chunk, num_warps=num_warps, num_stages=num_stages)
+                             block_m=block_m, chunk=chunk, num_warps=num_warps, num_stages=num_stages, acc16=acc16)
   return _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep, next_ln[0], next_ln[1], eps=eps,
                            add_input=add_input, block_m=block_m, chunk=chunk, num_warps=num_warps,
-                           num_stages=num_stages, ln_dtype=next_ln[2])
+                           num_stages=num_stages, acc16=acc16, ln_dtype=next_ln[2])
 
 
-@layered.jit(static_argnames=("eps", "add_input", "block_m", "chunk", "num_warps", "num_stages", "ln_dtype"))
+@layered.jit(static_argnames=("eps", "add_input", "block_m", "chunk", "num_warps", "num_stages", "acc16", "ln_dtype"))
 def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_scale=None, next_offset=None, *, eps=1e-5,
-                      add_input=False, block_m=None, chunk=None, num_warps=None, num_stages=None,
+                      add_input=False, block_m=None, chunk=None, num_warps=None, num_stages=None, acc16=None,
                       ln_dtype=None):
   """x [..., C]; ln_scale/ln_offset [C]; w1 [C, H]; b1 [H]; w2 [H, C]; b2 [C]. Returns x's shape.
 
@@ -193,17 +200,31 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
       return small.transition(xf, ln_scale, ln_offset, w1, b1, w2, b2, eps=eps, add_input=add_input).reshape(x.shape)
     return _xla_transition(xf, ln_scale, ln_offset, w1, b1, w2, b2, keep, eps=eps, add_input=add_input).reshape(x.shape)
   sm80_128 = not rocm and compute_capability() == 80 and c == 128 and hdim % 128 == 0 and m <= 300_000
-  block_m = block_m or (64 if wide or rocm else 128)
-  chunk = chunk or (64 if wide else 128 if sm80_128 else 32)
-  num_warps = num_warps or (8 if wide or sm80_128 else 4)
-  num_stages = num_stages or (1 if wide or rocm or sm80_128 else 2)
+  # the A100 below 16,384 rows (a pair under ~128 residues): 64-row blocks and 128-column chunks fill more of the GPU
+  sm80_small = sm80_128 and m < 16_384
+  # mid-sized pairs on 64-row blocks without keep; with it (the model's call) 128 rows and f32 from 16,384 rows
+  kept = sm80_128 and m >= 16_384  # (and without keep now the accumulator is f32 either way)
+  sm80_mid = sm80_128 and m < 131_072 and not kept
+  block_m = block_m or (64 if wide or rocm or sm80_small or sm80_mid else 128)
+  chunk = chunk or (128 if sm80_small else None)
+  # the A100 at 128 channels: 64-column chunks over 4 warps
+  chunk = chunk or (64 if wide or sm80_128 else 32)
+  # and at 256 (AF2's MSA): 4 warps
+  sm80_wide = wide and not rocm and compute_capability() == 80
+  num_warps = num_warps or (8 if wide and not sm80_wide else 4)
+  # and its second dot accumulated in f16 from 16,384 rows (half the output tile's registers, same error); not at 128
+  # channels (AF2's pair), where it is slower
+  acc16 = (sm80_wide and m >= 16_384) if acc16 is None else acc16
+  num_stages = num_stages or (1 if wide or rocm else 2)
   assert c & (c - 1) == 0 and 16 <= c <= 256 and hdim % 64 == 0, (c, hdim)
   vec = lambda n: pl.BlockSpec((n,), lambda i: (0,))
   rows = pl.BlockSpec((block_m, c), lambda i: (i, 0))
   n_in = 7 + (keep is not None) + 2 * emit
   out = layered.pallas_call(
-      functools.partial(_kernel, eps=eps, m=m, block_m=block_m, chunk=chunk, add_input=add_input,
-                        keep=keep is not None, next_ln=emit),
+      functools.partial(_kernel, eps=eps, m=m, block_m=block_m, chunk=chunk, add_input=add_input, acc16=acc16,
+                        keep=keep is not None, next_ln=emit,
+                        # the A100 where a block's rows are 16,384 elements (AF2's MSA, its pair from 131,072 rows)
+                        reload=add_input and not rocm and compute_capability() == 80 and block_m * c >= 16_384),
       grid=(pl.cdiv(m, block_m),),
       in_specs=[rows, vec(c), vec(c),
                 pl.BlockSpec((c, hdim), lambda i: (0, 0)), vec(hdim),

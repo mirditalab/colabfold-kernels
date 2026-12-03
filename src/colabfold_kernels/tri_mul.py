@@ -14,8 +14,8 @@ import jax, jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
-from colabfold_kernels.device import is_rocm, multiprocessor_count, shared_memory_limit
-from colabfold_kernels import layered
+from colabfold_kernels.device import compute_capability, is_rocm, multiprocessor_count, shared_memory_limit
+from colabfold_kernels import layered, regcap
 from colabfold_kernels.transition import fast, ln_rows, ref_ln, sigmoid, tanh_sigmoid, unless_padding
 from colabfold_kernels.tri_flash import e4m3
 
@@ -153,6 +153,8 @@ def _ln_gdp_persistent_kernel(x_ref, wp_ref, wg_ref, fold_ref, mask_ref, ol_ref,
 
 # swept on sm_120 at c = 128 (N = 256 and 1024): two programs per SM, 64 columns each; more of either was slower
 _PERSISTENT_WIDTH, _PERSISTENT_PER_SM = 64, 2
+# below this many rows the plain kernel (its LayerNorm inside) over the persistent one (which needs it folded first)
+SMALL_GDP = 16_384
 
 
 def _persistent_supported(k, ci):
@@ -164,7 +166,9 @@ def _ln_gdp_persistent(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps, blo
   """ln_gated_dual_proj's flat form [M, K] -> left, right [ci, M] with _ln_gdp_persistent_kernel."""
   M = x.shape[0]
   ci = wp.shape[1] // 2
-  groups = 2 * ci // _PERSISTENT_WIDTH
+  # the A100: 128 columns a program, x read once for both of a half's dots' 128 columns
+  width = 128 if compute_capability() == 80 else _PERSISTENT_WIDTH
+  groups = 2 * ci // width
   streams = max(1, min(pl.cdiv(M, block_m), multiprocessor_count() * _PERSISTENT_PER_SM // groups))
   def folded(wp, bp, wg, bg, ln_scale, ln_offset):
     (wp_s, fp), (wg_s, fg) = _fold(wp, ln_scale, ln_offset, bp, x.dtype), _fold(wg, ln_scale, ln_offset, bg, x.dtype)
@@ -173,7 +177,7 @@ def _ln_gdp_persistent(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps, blo
   wp_s, wg_s, fold = layered.map(folded, wp, bp, wg, bg, ln_scale, ln_offset)
   return layered.pallas_call(
       functools.partial(_ln_gdp_persistent_kernel, activation=activation, eps=eps, m=M, block_m=block_m,
-                        width=_PERSISTENT_WIDTH, streams=streams),
+                        width=width, streams=streams),
       grid=(streams, groups),
       out_shape=[jax.ShapeDtypeStruct((ci, M), x.dtype)] * 2,
       compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1), name="ln_gated_dual_proj",
@@ -410,7 +414,16 @@ def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5
   # past 128 channels the weights stream by output column
   chunk = None if epilogue_supported(K, ci, ci) else _STREAM[2]
   block_m, num_warps = (_STREAM[0], _STREAM[1]) if chunk else (block_m, 4)
-  if chunk is None and not fp8 and (x.ndim == 2 or not transpose and pad == 1) and _persistent_supported(K, ci):
+  # (in a layer stack the fold is made once for every layer, not a launch a call: the persistent kernel from 8,192 rows)
+  small = compute_capability() == 80 and x.size // K < (SMALL_GDP if layered.stacked(wp) is None else 8192)
+  if small and chunk is None and block_m == 64:
+    # a small pair on the A100: the plain kernel, its LayerNorm inside - the persistent one's fold costs more there
+    block_m = 32
+    if K == ci == 128 and x.size // K < 8192:
+      # ...and under 8,192 rows at 128 channels, 64-row blocks on 8 warps: the card is idle, a call a warp's chain
+      block_m, num_warps = 64, 8
+  if (chunk is None and not fp8 and (x.ndim == 2 or not transpose and pad == 1) and _persistent_supported(K, ci)
+      and not small):
     left, right = _ln_gdp_persistent(x.reshape(-1, K), ln_scale, ln_offset, wp, bp, wg, bg, mask.reshape(-1), eps=eps,
                                      block_m=block_m, activation=activation)
     return left.reshape(ci, *x.shape[:-1]), right.reshape(ci, *x.shape[:-1])
@@ -583,7 +596,14 @@ def _epilogue(x_cm, act, params, extra, dtype, *, eps, block_m, num_warps, num_s
   c, m = x_cm.shape
   ca, o = act.shape[1], params[2].shape[1]
   stream = not epilogue_supported(c, ca, o)
-  if stream:
+  maxnreg = None
+  if not stream and c == ca == o == 128 and block_m == 64 and num_warps == 4 and compute_capability() == 80:
+    # AF2's triangle on the A100: the whole tile spills under any cap; in two column halves a 160 cap holds, more warps
+    stream, chunk, num_stages, maxnreg = True, 64, 1, 160
+    if m < 8_192:
+      # ...and a small pair (to 88 residues, the card idle): the whole tile's columns on 8 warps, uncapped
+      num_warps, chunk, maxnreg = 8, 128, None
+  elif stream:
     (block_m, num_warps, chunk), num_stages = _STREAM, 1
     # Triton on NVIDIA stages ~5 bytes a row and channel in shared memory (64 rows x 512: 160 KB): rows to fit the card
     smem = None if is_rocm() else shared_memory_limit()
@@ -610,6 +630,7 @@ def _epilogue(x_cm, act, params, extra, dtype, *, eps, block_m, num_warps, num_s
       input_output_aliases={1: 0} if add_input else ({2 + len(params): 0} if extra else {}),
       compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=num_stages),
       name="trimul_epilogue",
+      **regcap.metadata(maxnreg),
   )(x_cm, act, *params, *extra, *([] if keep is None else [keep.reshape(m)]))
 
 
