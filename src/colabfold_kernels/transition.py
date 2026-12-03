@@ -12,6 +12,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
+from colabfold_kernels import layered
 from colabfold_kernels.device import compute_capability, is_rocm
 
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
@@ -109,8 +110,7 @@ def supported(c, hdim):
   return c & (c - 1) == 0 and 16 <= c <= (128 if is_rocm() else 256) and hdim % 64 == 0
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "add_input", "block_m", "chunk", "num_warps",
-                                             "num_stages"))
+@layered.jit(static_argnames=("eps", "add_input", "block_m", "chunk", "num_warps", "num_stages"))
 def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1e-5, add_input=False, block_m=None,
                      chunk=None, num_warps=None, num_stages=None):
   """x [..., C]; ln_scale/ln_offset [C]; w1 [C, H]; b1 [H]; w2 [H, C]; b2 [C]. Returns x's shape.
@@ -132,7 +132,7 @@ def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1
   num_stages = num_stages or (1 if wide or rocm or sm80_128 else 2)
   assert c & (c - 1) == 0 and 16 <= c <= 256 and hdim % 64 == 0, (c, hdim)
   vec = lambda n: pl.BlockSpec((n,), lambda i: (0,))
-  out = pl.pallas_call(
+  out = layered.pallas_call(
       functools.partial(_kernel, eps=eps, m=m, block_m=block_m, chunk=chunk, add_input=add_input),
       grid=(pl.cdiv(m, block_m),),
       in_specs=[pl.BlockSpec((block_m, c), lambda i: (i, 0)), vec(c), vec(c),
@@ -144,6 +144,8 @@ def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1
       input_output_aliases={0: 0} if add_input else {},
       compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=num_stages),
       name="fused_transition",
+      # (the LayerNorms and both linears: read from the stack's parameters inside a layer stack)
+      weights=(1, 2, 3, 4, 5, 6),
   )(xf, ln_scale, ln_offset, w1, b1, w2, b2, *([] if keep is None else [keep.reshape(m)]))
   return out.reshape(x.shape)
 

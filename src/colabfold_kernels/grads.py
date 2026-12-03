@@ -4,6 +4,8 @@ import functools
 import jax
 import jax.numpy as jnp
 
+from colabfold_kernels import layered
+
 
 def _zero_like_cotangent(x):
   """An integral input takes the empty float0 cotangent."""
@@ -46,7 +48,7 @@ def differentiable_layer_norm(fwd):
   """Wrap a fused layer norm so a gradient can pass through it."""
   @functools.wraps(fwd)
   def call(x, scale, offset, *, eps=1e-5):
-    return _layer_norm(fwd, x, scale, offset, eps)
+    return _layer_norm(layered.rebind(fwd, (x, scale, offset)), x, scale, offset, eps)
   return call
 
 
@@ -98,7 +100,7 @@ def differentiable_gated_dual_proj(fwd, activation):
   """Wrap a fused gated dual projection so a gradient can pass through it."""
   @functools.wraps(fwd)
   def call(x, wp, bp, wg, bg, mask, *, split=False, channel_major=False):
-    return _gdp(fwd, x, wp, bp, wg, bg, mask, split, channel_major, activation)
+    return _gdp(layered.rebind(fwd, (x, wp, bp, wg, bg, mask)), x, wp, bp, wg, bg, mask, split, channel_major, activation)
   return call
 
 
@@ -113,7 +115,7 @@ def differentiable_via(fwd, ref, nondiff=()):
     if set(kwargs) - set(nondiff):
       raise TypeError(f"{getattr(fwd, '__name__', fwd)}: pass {sorted(set(kwargs) - set(nondiff))} positionally")
     static = tuple(sorted(kwargs.items()))
-    return _via(fwd, ref, static, *args)
+    return _via(layered.rebind(fwd, args), ref, static, *args)
   return functools.wraps(fwd)(call)
 
 

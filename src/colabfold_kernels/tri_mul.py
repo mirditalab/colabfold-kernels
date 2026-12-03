@@ -15,6 +15,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
 from colabfold_kernels.device import is_rocm, multiprocessor_count, shared_memory_limit
+from colabfold_kernels import layered
 from colabfold_kernels.transition import fast, ln_rows, ref_ln, sigmoid, unless_padding
 from colabfold_kernels.tri_flash import e4m3
 
@@ -165,14 +166,18 @@ def _ln_gdp_persistent(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps, blo
   ci = wp.shape[1] // 2
   groups = 2 * ci // _PERSISTENT_WIDTH
   streams = max(1, min(pl.cdiv(M, block_m), multiprocessor_count() * _PERSISTENT_PER_SM // groups))
-  (wp_s, fp), (wg_s, fg) = _fold(wp, ln_scale, ln_offset, bp, x.dtype), _fold(wg, ln_scale, ln_offset, bg, x.dtype)
-  fold = jnp.stack([fp[0], fg[0], fp[1], fg[1]])
-  return pl.pallas_call(
+  def folded(wp, bp, wg, bg, ln_scale, ln_offset):
+    (wp_s, fp), (wg_s, fg) = _fold(wp, ln_scale, ln_offset, bp, x.dtype), _fold(wg, ln_scale, ln_offset, bg, x.dtype)
+    return wp_s, wg_s, jnp.stack([fp[0], fg[0], fp[1], fg[1]])
+  # (inside a layer stack: folded once for every layer, and the kernel reads its layer's - layered)
+  wp_s, wg_s, fold = layered.map(folded, wp, bp, wg, bg, ln_scale, ln_offset)
+  return layered.pallas_call(
       functools.partial(_ln_gdp_persistent_kernel, activation=jax.nn.sigmoid, eps=eps, m=M, block_m=block_m,
                         width=_PERSISTENT_WIDTH, streams=streams),
       grid=(streams, groups),
       out_shape=[jax.ShapeDtypeStruct((ci, M), x.dtype)] * 2,
       compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1), name="ln_gated_dual_proj",
+      weights=(1, 2, 3),
   )(x, wp_s, wg_s, fold, mask)
 
 
@@ -329,8 +334,7 @@ def _gdp_tiled(x, wp, bp, wg, bg, mask, activation):
   return out[:M]
 
 
-@functools.partial(jax.jit,
-                   static_argnames=("block_m", "split", "channel_major", "activation"))
+@layered.jit(static_argnames=("block_m", "split", "channel_major", "activation"))
 def gated_dual_proj(x, wp, bp, wg, bg, mask, *, block_m=None, split=False,
                     channel_major=False, activation=jax.nn.sigmoid):
   # x [M,K]; wp/wg [K,P]; bp/bg [P]; mask [M].
@@ -388,7 +392,7 @@ def gated_dual_proj(x, wp, bp, wg, bg, mask, *, block_m=None, split=False,
   return left[:M], right[:M]
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "block_m", "fp8", "transpose", "pad"))
+@layered.jit(static_argnames=("eps", "block_m", "fp8", "transpose", "pad"))
 def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5, block_m=64, fp8=False,
                        transpose=False, pad=1):
   """gated_dual_proj(LN(x), ..., split=True, channel_major=True) in one pass over the raw input x [M, K].
@@ -412,8 +416,9 @@ def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5
     left, right = _ln_gdp_tiled(x.reshape(-1, K), ln_scale, ln_offset, wp, bp, wg, bg, mask.reshape(-1), eps=eps)
     return left.reshape(ci, *x.shape[:-1]), right.reshape(ci, *x.shape[:-1])
   dtype = jnp.float8_e4m3fn if fp8 else x.dtype
-  halves = [t for w, b in ((wp, bp), (wg, bg)) for t in (w[:, :ci], b[:ci])]
-  halves += [t for w, b in ((wp, bp), (wg, bg)) for t in (w[:, ci:], b[ci:])]
+  # the weights and biases whole, twice: the left half's block of each, then the right's (no slice of them made)
+  halves = [wp, bp, wg, bg] * 2
+  right = lambda spec: pl.BlockSpec(spec.block_shape, lambda *g: (*spec.index_map(*g)[:-1], 1))
   m_out = None
   if x.ndim == 3 and transpose:
     # grid (a block, b): each block is block_m rows of column b of the pair, stored at (b, a); b innermost, so
@@ -447,15 +452,16 @@ def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5
     mspec = pl.BlockSpec((block_m,), lambda i: (i,))
     out = pl.BlockSpec((ci, block_m), lambda i: (0, i))
     out_shape = [jax.ShapeDtypeStruct((ci, M), dtype)] * 2
-  left, right = pl.pallas_call(
+  left, right = layered.pallas_call(
       functools.partial(_ln_gdp_kernel, activation=jax.nn.sigmoid, eps=eps, m=m, block_m=block_m,
                         row_axis=row_axis, m_out=m_out, fp8=fp8, chunk=chunk),
       grid=grid,
-      in_specs=[xspec, vec(K), vec(K)] + [wspec, vec(ci)] * 4 + [mspec],
+      in_specs=[xspec, vec(K), vec(K)] + [wspec, vec(ci)] * 2 + [right(wspec), right(vec(ci))] * 2 + [mspec],
       out_specs=[out, out],
       out_shape=out_shape,
       # swept on the L40S: 15% faster than 128 rows x 8 warps
       compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=1), name="ln_gated_dual_proj",
+      weights=range(1, 11),
   )(x, ln_scale, ln_offset, *halves, mask)
   return left, right
 
@@ -548,7 +554,7 @@ def epilogue_supported(c, ca, o):
   return all(w & (w - 1) == 0 and 16 <= w <= 128 for w in (c, ca, o))
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "block_m", "num_warps", "num_stages"))
+@layered.jit(static_argnames=("eps", "block_m", "num_warps", "num_stages"))
 def trimul_epilogue(x_cm, act, ln_scale, ln_offset, wo, bo, wg, bg, residual=None, *, eps=1e-5,
                     block_m=64, num_warps=4, num_stages=2):
   """Fused triangle-multiplication output: sigmoid(act @ wg + bg) * (LN(x_cm.T) @ wo + bo).
@@ -583,8 +589,9 @@ def _epilogue(x_cm, act, params, extra, dtype, *, eps, block_m, num_warps, num_s
                              residual=bool(extra), keep=keep is not None, chunk=chunk if stream else None)
   vec = lambda n: pl.BlockSpec((n,), lambda i: (0,))
   rows = pl.BlockSpec((block_m, o), lambda i: (i, 0))
-  return pl.pallas_call(
+  return layered.pallas_call(
       kernel,
+      weights=range(2, 2 + len(params)),
       grid=(pl.cdiv(m, block_m),),
       in_specs=[pl.BlockSpec((c, block_m), lambda i: (0, i)),
                 pl.BlockSpec((block_m, ca), lambda i: (i, 0)), vec(c), vec(c),
@@ -647,20 +654,22 @@ def _epilogue_tiled(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, w
   c, m = x_cm.shape
   ca, o = x.shape[1], wo.shape[1]
   assert not add_input or o == ca, (o, ca)  # the residual is read over the output's columns
-  (wo_s, fo), (wg_s, fg) = _fold(wo, ln_scale, ln_offset, bo, x.dtype), _fold(wg, in_scale, in_offset, bg, x.dtype)
+  (wo_s, fo) = layered.map(lambda w, s, f, b: _fold(w, s, f, b, x.dtype), wo, ln_scale, ln_offset, bo)
+  (wg_s, fg) = layered.map(lambda w, s, f, b: _fold(w, s, f, b, x.dtype), wg, in_scale, in_offset, bg)
   keep = jnp.ones((m,), x.dtype) if keep is None else keep.reshape(m)
   # the product's statistics over what the kernel reads: rows keep leaves out as zeros
   sx = _row_stats(jnp.where(keep[None, :] > 0, x_cm, 0), 0, eps)
-  return pl.pallas_call(
+  return layered.pallas_call(
       functools.partial(_epilogue_tiled_kernel, m=m, c=c, ca=ca, block_m=_TILED[0], block_n=_TILED[1], block_k=64,
                         add_input=add_input),
+      weights=(4, 5, 6, 7),
       grid=_tile_grid(pl.cdiv(m, _TILED[0]), o // _TILED[1], True),
       out_shape=jax.ShapeDtypeStruct((m, o), x.dtype),
       compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=3), name="trimul_epilogue",
   )(x_cm, x, sx, _row_stats(x, 1, eps), wo_s, wg_s, fo, fg, keep)
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "add_input", "block_m", "num_warps", "num_stages"))
+@layered.jit(static_argnames=("eps", "add_input", "block_m", "num_warps", "num_stages"))
 def trimul_epilogue_ln(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, keep=None, *, eps=1e-5,
                        add_input=False, block_m=64, num_warps=4, num_stages=2):
   """trimul_epilogue gated by LN(x), recomputed from the raw module input x [M, Ca] with in_scale/in_offset.
@@ -722,8 +731,8 @@ def _ln_kernel(x_ref, scale_ref, offset_ref, o_ref, *, eps, m, c, block_m):
     mean = jnp.sum(x, axis=-1, keepdims=True) / c
     d = jnp.where(cols[None, :], x - mean, 0.0)
     var = jnp.sum(d * d, axis=-1, keepdims=True) / c
-    scale = plgpu.load(scale_ref, mask=cols, other=0.0)
-    offset = plgpu.load(offset_ref, mask=cols, other=0.0)
+    scale = plgpu.load(scale_ref.at[...], mask=cols, other=0.0)
+    offset = plgpu.load(offset_ref.at[...], mask=cols, other=0.0)
   y = d * jax.lax.rsqrt(var + eps)
   y = y * scale[None, :].astype(jnp.float32) + offset[None, :].astype(jnp.float32)
   plgpu.store(o_ref, y.astype(o_ref.dtype), mask=valid)
@@ -733,7 +742,7 @@ def _ln_kernel(x_ref, scale_ref, offset_ref, o_ref, *, eps, m, c, block_m):
 _TILE_BYTES = 32 * 1024
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "block_m", "out_dtype"))
+@layered.jit(static_argnames=("eps", "block_m", "out_dtype"))
 def pallas_layer_norm(x, scale, offset, *, eps=1e-5, block_m=64, out_dtype=None):
   # x [..., c]; normalize over last axis; scale/offset [c]. Returns x's shape, in out_dtype or x's dtype.
   c = x.shape[-1]
@@ -742,8 +751,9 @@ def pallas_layer_norm(x, scale, offset, *, eps=1e-5, block_m=64, out_dtype=None)
   m = xf.shape[0]
   rows = max(1, _TILE_BYTES // (bc * x.dtype.itemsize))
   block_m = min(block_m, 1 << (rows.bit_length() - 1))
-  out = pl.pallas_call(
+  out = layered.pallas_call(
       functools.partial(_ln_kernel, eps=eps, m=m, c=c, block_m=block_m),
+      weights=(1, 2),
       grid=(pl.cdiv(m, block_m),),
       in_specs=[pl.BlockSpec((block_m, bc), lambda i: (i, 0)),
                 pl.BlockSpec((bc,), lambda i: (0,)),

@@ -19,12 +19,12 @@ from colabfold_kernels.device import compute_capability, is_rocm, l2_cache_size
 from colabfold_kernels.transition import ln_rows, ref_ln, unless_padding
 from colabfold_kernels.tri_flash import LOG2E, NEG, _chunks, _kernel, _pow2_tile, e4m3, fp8_supported
 from colabfold_kernels.tri_mul import pallas_layer_norm
-from colabfold_kernels import regcap
+from colabfold_kernels import layered, regcap
 
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
 
 
-@functools.partial(jax.jit, static_argnames=(
+@layered.jit(static_argnames=(
     "sm_scale", "column", "block_q", "block_k", "num_warps", "num_stages", "half", "out_dtype", "group", "trim",
     "maxnreg"))
 def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, column=False, block_q=None,
@@ -112,7 +112,7 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   if gated:
     in_specs += [q_spec(gs), pl.BlockSpec((None, dk), at(lambda i, h, j: (h, 0)))]
     args += [p, gate_bias]
-  return pl.pallas_call(
+  return layered.pallas_call(
       functools.partial(_kernel, sm_scale=sm_scale, block_q=block_q, block_k=block_k, sq=s, d=D,
                         chunks=chunks, gated=gated, fp8=fp8, prefix=True, half=half, group=group or 1, trim=trim,
                         log2_bias=log2_bias, biased=biased),
@@ -123,6 +123,7 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
       compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=num_stages),
       name="packed_attention",
       **regcap.metadata(maxnreg),
+      weights=(len(args) - 1,) if gated else (),  # (the gate's bias)
   )(*args)
 
 
@@ -271,7 +272,7 @@ def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, hea
           plgpu.store(p_ref.at[:, pl.ds(half.index(g) * n + c0, chunk)], out.astype(p_ref.dtype),
                       mask=rows[:, None])
     if heads and bias_dot:
-      wbt = plgpu.load(wb_ref, mask=hm[None, :], other=0.0)
+      wbt = plgpu.load(wb_ref.at[...], mask=hm[None, :], other=0.0)
       b = _dot(y, wbt).T
       plgpu.store(b_ref, b.astype(b_ref.dtype), mask=bias_rows)
     for h in range(0 if bias_dot else heads):
@@ -287,7 +288,7 @@ def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, hea
   unless_padding(keep_ref, rows, compute, padding)
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "block_m", "num_warps", "num_stages", "f8_slots", "f8_scales",
+@layered.jit(static_argnames=("eps", "block_m", "num_warps", "num_stages", "f8_slots", "f8_scales",
                                              "p_dtype", "slab"))
 def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None, *, eps=1e-5, block_m=None,
                   num_warps=None, num_stages=None, f8_slots=(), f8_scales=None, p_dtype=None, slab=None):
@@ -346,7 +347,7 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   if heads:
     bh = max(16, 1 << (heads - 1).bit_length()) if bias_dot else heads
     in_specs.append(pl.BlockSpec((a, bh) if bias_dot else (heads, a), lambda i: (0, 0)))
-    args.append(wb if bias_dot else wb.T)
+    args.append(wb if bias_dot else layered.map(jnp.transpose, wb))
     out_specs.append(pl.BlockSpec((bh, block_m), lambda i: (0, i)))
     out_shape.append(jax.ShapeDtypeStruct((heads, m), x.dtype))
   if keep is not None:
@@ -358,7 +359,7 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   if f8_slots:
     out_specs.append(pl.BlockSpec((block_m, len(f8_slots) * n), lambda i: (i, 0)))
     out_shape.append(jax.ShapeDtypeStruct((m, len(f8_slots) * n), jnp.float8_e4m3fn))
-  out = pl.pallas_call(
+  out = layered.pallas_call(
       functools.partial(_ln_proj_kernel, eps=eps, m=m, block_m=block_m, slots=slots, heads=heads,
                         f8_slots=f8_slots, f8_scales=f8_scales, keep=keep is not None, bias_dot=bias_dot,
                         slab=None if slab is None else slab[1:]),
@@ -368,6 +369,7 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
       out_shape=out_shape,
       compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=num_stages),
       name="ln_projection",
+      weights=range(1, 3 + bool(slots) + bool(heads)),  # (the LayerNorm, the slots' weights, the bias heads')
   )(x, ln_scale, ln_offset, *args)
   out = list(out)
   p, b = (out.pop(0) if slots else None), (out.pop(0) if heads else None)
@@ -422,7 +424,7 @@ def output_projection_supported(k, c):
   return (k % 64 == 0 or projection_supported(k)) and c & (c - 1) == 0 and 16 <= c <= 256
 
 
-@functools.partial(jax.jit, static_argnames=("block_m", "num_warps", "num_stages", "slab"))
+@layered.jit(static_argnames=("block_m", "num_warps", "num_stages", "slab"))
 def output_projection(o, w, b, residual=None, keep=None, start=None, *, block_m=None, num_warps=None, num_stages=None,
                       slab=None):
   """o [M, k] @ w [k, c] + b, plus residual [M, c] when given, in one pass.
@@ -450,7 +452,7 @@ def output_projection(o, w, b, residual=None, keep=None, start=None, *, block_m=
   if slab is not None:
     extra.append(start.reshape(1).astype(jnp.int32))
     specs.append(pl.BlockSpec((1,), lambda i: (0,)))
-  return pl.pallas_call(
+  return layered.pallas_call(
       functools.partial(_out_proj_kernel, m=m, block_m=block_m, block_k=block_k, residual=residual is not None,
                         keep=keep is not None, slab=None if slab is None else slab[1:]),
       grid=(pl.cdiv(m, block_m),),
@@ -462,6 +464,7 @@ def output_projection(o, w, b, residual=None, keep=None, start=None, *, block_m=
       input_output_aliases={} if residual is None else {3: 0},
       compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=num_stages),
       name="output_projection",
+      weights=(1, 2),
   )(o, w, b, *extra)
 
 
