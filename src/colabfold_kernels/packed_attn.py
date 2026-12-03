@@ -38,6 +38,7 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   once the bias outgrows half the L2, else none.
   trim: skip what padding costs (see trim_limits): a row's key blocks past its last unmasked key, and every query past
   the last token any row lets through; those queries and rows with no unmasked key give zeros."""
+  kmask, lead, limits = split_kmask(kmask)
   X, Y, G, H, D = p.shape
   rocm = is_rocm()
   half = (p.dtype == jnp.float16 and kv is None) if half is None else half
@@ -99,14 +100,15 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
     args.append(bias)
   in_specs.append(pl.BlockSpec((None, s), at(lambda i, h, j: (j, 0))))
   args.append(kmask)
-  # leading key blocks with no masked key skip the mask (ColabFold masks padding only): -25% loop instructions on sm_80
-  lead = jnp.where(kmask.all(axis=1), s, jnp.argmin(kmask, axis=1))
+  # leading keys before a batch's first masked one skip the mask (ColabFold masks padding only): -25% loop instructions
+  # on sm_80. A (kmask, lead) pair carries them made once outside the layer scan (key_lead); the kernel takes the blocks
   in_specs.append(pl.BlockSpec((1,), at(lambda i, h, j: (j,))))
-  args.append((lead // block_k).astype(jnp.int32))
+  args.append((key_lead(kmask) if lead is None else lead).astype(jnp.int32))
   if trim:
-    ends, lim = trim_limits(kmask, block_k)
+    # each batch's keys to its last unmasked one and the queries' limit: from the kmask if it carries them, else reduced
+    last, lim = trim_limits(kmask, 1) if limits is None else limits
     in_specs += [pl.BlockSpec((1,), at(lambda i, h, j: (j,))), pl.BlockSpec((1,), lambda *_: (0,))]
-    args += [ends, lim]
+    args += [last.astype(jnp.int32), lim.astype(jnp.int32)]
   if gated:
     in_specs += [q_spec(gs), pl.BlockSpec((None, dk), at(lambda i, h, j: (h, 0)))]
     args += [p, gate_bias]
@@ -122,6 +124,27 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
       name="packed_attention",
       **regcap.metadata(maxnreg),
   )(*args)
+
+
+def key_lead(kmask):
+  """Each batch's keys before its first masked one ([batch] int32): the keys packed_attention's kernel reads unmasked.
+  Made once where the mask is (a (kmask, key_lead(kmask)) pair), it is no reduction a call."""
+  s = kmask.shape[1]
+  return jnp.where(kmask.all(axis=1), s, jnp.argmin(kmask, axis=1)).astype(jnp.int32)
+
+
+def key_limits(kmask):
+  """(last [batch] int32, lim [1] int32): trim_limits a key at a time, what packed_attention's trim reads. Made once
+  where the mask is (a (kmask, key_lead, key_limits) triple), they are no reductions a call."""
+  return trim_limits(kmask, 1)
+
+
+def split_kmask(kmask):
+  """(kmask, lead or None, limits or None) from a key mask, a (kmask, key_lead) pair or a (kmask, key_lead,
+  key_limits) triple."""
+  if not isinstance(kmask, (tuple, list)):
+    return kmask, None, None
+  return tuple(kmask) if len(kmask) == 3 else (*kmask, None)
 
 
 def trim_limits(kmask, block_k):
@@ -149,6 +172,7 @@ def unsplit_kv(p, kv):
 def ref_packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, column=False, out_dtype=None,
                          trim=False):
   """float32 reference."""
+  kmask = split_kmask(kmask)[0]
   p = (p if kv is None else unsplit_kv(p, kv)).astype(jnp.float32)
   if column:
     p = jnp.swapaxes(p, 0, 1)
@@ -168,6 +192,7 @@ def attention_via(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, column=F
                   trim=False):
   """packed_attention through a differentiable heads-major attention(q, k, v, mask_bias, bias, scale):
   the backward's reference, so the backward runs that kernel's backward."""
+  kmask = split_kmask(kmask)[0]
   p = p if kv is None else unsplit_kv(p, kv)
   pp = jnp.swapaxes(p, 0, 1) if column else p
   q, k, v = (jnp.swapaxes(pp[:, :, i], 1, 2) for i in range(3))

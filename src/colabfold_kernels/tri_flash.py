@@ -88,11 +88,11 @@ def _kernel(q_ref, k_ref, v_ref, *rest,
             trim=False, log2_bias=False, biased=True):
   # gated: a gate [block_q, W] and its bias [W] come first, the output is o * sigmoid(gate + bias)
   # fp8: k and v come in e4m3 (fp8_supported), q is cast here, both dots accumulate in fp32
-  # prefix: the row's count of leading key blocks with no masked key comes first; those skip the key mask
+  # prefix: the row's count of keys before its first masked one comes first; key blocks wholly inside skip the mask
   # half (CUDA): the scores in f16, the bias (log2 domain, f16) the q.k^T accumulator, packed f16 max, subtract and
   # exp2; the row sum p.1 on the tensor cores
   # log2_bias (ROCm's bf16 path): the bias comes times log2(e) and q is scaled once here, one add a score instead of three
-  # trim: after the prefix, the row's count of key blocks up to its last unmasked key, and the token count past which
+  # trim: after the prefix, the row's count of keys up to its last unmasked one, and the token count past which
   # every query is padding; blocks past the first are skipped, a row with no key or a query past the second writes
   # zeros (a padded row, which averaged its masked keys before)
   bias_ref, *rest = rest if biased else (None, *rest)
@@ -199,10 +199,10 @@ def _kernel(q_ref, k_ref, v_ref, *rest,
   carry = (os, m_i, l_i)
   whole = sk // block_k
   if trim:
-    end = jnp.where(pl.program_id(0) // group * block_q < lim_ref[0], end_ref[0], 0)
+    end = jnp.where(pl.program_id(0) // group * block_q < lim_ref[0], (end_ref[0] + (block_k - 1)) // block_k, 0)
     whole = jnp.minimum(end, whole)
   if prefix:
-    full = jnp.minimum(pre_ref[0], whole)
+    full = jnp.minimum(pre_ref[0] // block_k, whole)
     carry = jax.lax.fori_loop(0, full, functools.partial(body, masked=False), carry)
     carry = jax.lax.fori_loop(full, whole, body, carry)
   else:
