@@ -208,11 +208,15 @@ def rebind(fn, args):
   stacks = tuple(stacked(a) for a in args)
   if all(s is None for s in stacks):
     return fn
-  layer = state.index
 
   @functools.wraps(fn)
   def call(*inner, **kwargs):
-    inner_state = _State(layer)
+    # the layer of the stack being traced now, not a captured one: a gradient's retrace runs outside the stack, where
+    # the captured index would be a tracer of a finished trace, and takes the plain path
+    outer = _STATE.get()
+    if outer is None:
+      return fn(*inner, **kwargs)
+    inner_state = _State(outer.index)
     for a, s in zip(inner, stacks):
       if s is not None:
         inner_state.entries[id(a)] = (a, s)

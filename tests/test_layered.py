@@ -59,7 +59,7 @@ def test_transition_reads_stacked_weights(rows, expect):
 def test_gradient_is_the_plain_one():
   """The backward goes through the reference on the slices, whatever the forward read."""
   rng = np.random.default_rng(1)
-  count, c, h, rows = 3, 128, 256, 64 * 40
+  count, c, h, rows = 3, 128, 256, 64 * 90  # (past transition.SMALL_XLA: the fused kernel on every card)
   x = jnp.asarray(rng.standard_normal((rows, c)).astype(np.float32)).astype(jnp.bfloat16)
   weights = _weights(rng, count, c, h)
   fused = fused_ops.transition(GC, x.dtype, c, h)
