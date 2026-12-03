@@ -5,9 +5,9 @@ import numpy as np
 import pytest
 
 from colabfold_kernels import fused_ops, layered, packed_attn as pa, small, transition as t
-from colabfold_kernels.device import compute_capability
+from colabfold_kernels.device import ampere_or_newer
 
-pytestmark = pytest.mark.skipif(compute_capability() != 80, reason="the small kernels run on the A100")
+pytestmark = pytest.mark.skipif(not ampere_or_newer(), reason="the small kernels run from sm_80")
 GC = {"use_pallas": True}
 B = jnp.bfloat16
 

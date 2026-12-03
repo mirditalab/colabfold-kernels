@@ -11,7 +11,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
 from colabfold_kernels import layered
-from colabfold_kernels.device import compute_capability, is_rocm
+from colabfold_kernels.device import ampere_or_newer, is_rocm
 from colabfold_kernels.transition import ln_rows, ref_ln, sigmoid
 
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
@@ -23,7 +23,7 @@ MAX_ROWS = 2048
 
 def supported(m, k, n):
   """m rows of k channels into n: k a whole power-of-two tile, n in 64-column chunks."""
-  return (not is_rocm() and compute_capability() == 80 and m <= MAX_ROWS and k & (k - 1) == 0 and 64 <= k <= 256
+  return (not is_rocm() and ampere_or_newer() and m <= MAX_ROWS and k & (k - 1) == 0 and 64 <= k <= 256
           and n % 64 == 0)
 
 

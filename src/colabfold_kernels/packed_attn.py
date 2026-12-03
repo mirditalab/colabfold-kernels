@@ -15,7 +15,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
-from colabfold_kernels.device import compute_capability, is_rocm, l2_cache_size
+from colabfold_kernels.device import ampere_or_newer, compute_capability, is_rocm, l2_cache_size
 from colabfold_kernels.transition import ln_rows, ref_ln, unless_padding
 from colabfold_kernels.tri_flash import LOG2E, NEG, _chunks, _kernel, _pow2_tile, e4m3, fp8_supported
 from colabfold_kernels.tri_mul import pallas_layer_norm
@@ -380,13 +380,14 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   f8_scales = f8_scales or (1.0,) * len(f8_slots)
   m, a = x.shape
   cc = compute_capability()
-  if slab is not None and cc == 80 and a == 256 and w is not None and wb is None and not f8_slots and keep is None:
+  if (slab is not None and ampere_or_newer() and a == 256 and w is not None and wb is None and not f8_slots
+      and keep is None):
     # the A100 GEMM path below has no row map: the slab's rows gathered first
     x, slab = slab_rows(x, start, slab), None
   m = x.shape[0] if slab is None else slab[0]
   # keep only promises zeros in row blocks it leaves out entirely, and LN-projected padding rows are masked downstream
   # by every caller: the GEMM path takes keep too
-  if (cc == 80 and a == 256 and w is not None and wb is None and not f8_slots and (keep is None or GEMM_KEEP)
+  if (ampere_or_newer() and a == 256 and w is not None and wb is None and not f8_slots and (keep is None or GEMM_KEEP)
       and block_m is None and num_warps is None and num_stages is None):
     # on an A100 at 256 channels, 32-row blocks stream 512 KB of weights each (2.16 GB at 512x264); writing the
     # normed rows directly in p_dtype (f16 for half_attention) lets cuBLAS run one native GEMM with no conversion pass

@@ -13,7 +13,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
 from colabfold_kernels import layered
-from colabfold_kernels.device import compute_capability, is_rocm
+from colabfold_kernels.device import ampere_or_newer, compute_capability, is_rocm
 
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
 
@@ -145,7 +145,7 @@ def supported(c, hdim):
 
 def emits_ln(c, hdim, m):
   """Whether fused_transition_ln's kernel is the one fused_transition runs: AF2's MSA transition past SMALL_XLA."""
-  return not is_rocm() and compute_capability() == 80 and c == 256 and hdim % 64 == 0 and m * c > SMALL_XLA
+  return not is_rocm() and ampere_or_newer() and c == 256 and hdim % 64 == 0 and m * c > SMALL_XLA
 
 
 @functools.partial(jax.jit, static_argnames=("eps", "ln_dtype"))
@@ -191,7 +191,7 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
   # swept on sm_120 and gfx1151: the fp32 [block_m, C] accumulator lives in registers
   wide, rocm = c > 128, is_rocm()
   emit = next_scale is not None
-  if not rocm and compute_capability() == 80 and m * c <= SMALL_XLA and block_m is None and not emit:
+  if not rocm and ampere_or_newer() and m * c <= SMALL_XLA and block_m is None and not emit:
     # a few row blocks stream the whole weights through one or two SMs: on the A100 cuBLAS's split GEMMs are 5-12x
     # faster below ~half a million elements (AF2's single-sequence MSA, small pairs). Same roundings as the kernel.
     from colabfold_kernels import small
@@ -247,7 +247,7 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
 def split_supported(c, hdim, m):
   """Whether split_transition is the form to run: AF2's MSA transition from SPLIT_ROWS rows. The caller
   then has LN(x) made by the module before (output_projection_ln)."""
-  return not is_rocm() and compute_capability() == 80 and c == 256 and hdim == 1024 and m >= SPLIT_ROWS
+  return not is_rocm() and ampere_or_newer() and c == 256 and hdim == 1024 and m >= SPLIT_ROWS
 
 
 def _relu_proj_kernel(h_ref, b1_ref, w2_ref, b2_ref, *refs, eps, m, block_m, chunk, keep=False, next_ln=False):

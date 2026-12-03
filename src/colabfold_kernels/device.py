@@ -12,6 +12,11 @@ def compute_capability():
     return None
 
 
+def ampere_or_newer():
+  """sm_80 on: the cuBLAS projection, LayerNorm chain and single-sequence kernels (measured on the A100 and sm_120)."""
+  return (compute_capability() or 0) >= 80
+
+
 @functools.lru_cache(maxsize=None)
 def is_rocm():
   """True on an AMD GPU, where Triton tiles want other sizes than on NVIDIA."""

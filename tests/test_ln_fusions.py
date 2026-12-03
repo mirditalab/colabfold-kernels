@@ -160,7 +160,7 @@ def expect(name, ok, detail):
   bad += not ok
   print(f"{'ok ' if ok else 'BAD'} {name}: {detail}")
 
-from colabfold_kernels.device import compute_capability, is_rocm
+from colabfold_kernels.device import ampere_or_newer, compute_capability, is_rocm
 if (compute_capability() or 0) >= 89 and not is_rocm():
   from colabfold_kernels.tri_flash import e4m3
   for n, d in ((259, 32), (130, 64)):
@@ -259,9 +259,9 @@ if compute_capability() is not None and not is_rocm():
   expect("ln_projection p_dtype f16", ph.dtype == jnp.float16 and bh.dtype == dt and rel(ph, pr) < 1e-2,
          f"max rel {rel(ph, pr):.2e}")
 
-# the transition emitting the next module's LayerNorm (the A100's MSA transition kernel): its output the plain
+# the transition emitting the next module's LayerNorm (the MSA transition kernel, sm_80 on): its output the plain
 # kernel's bit for bit, blocks keep leaves out included, and LN(that) in the dtype asked for
-if compute_capability() == 80 and not is_rocm():
+if ampere_or_newer() and not is_rocm():
   from colabfold_kernels import transition as tr
   m, c, hd = 4096 + 37, 256, 1024
   x, sc, of, ns, no = f(m, c, s=1.), f32(c), f32(c), f32(c), f32(c)

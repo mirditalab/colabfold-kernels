@@ -432,8 +432,10 @@ def output_projection(global_config, dtype, num_input, num_output):
 
 def output_projection_ln(global_config, dtype, num_input, num_output):
   """-> f(o, w, b, residual, ln_scale, ln_offset, keep=None, *, eps, ln_dtype) -> (out, LN(out)) or None: the output
-  projection emitting the next module's LayerNorm (Pallas on CUDA, from sm_80)."""
-  if not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None:
+  projection emitting the next module's LayerNorm (Pallas, sm_80 on)."""
+  from colabfold_kernels.device import ampere_or_newer, is_rocm
+  if (not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None
+      or not ampere_or_newer() or is_rocm()):
     return None
   from colabfold_kernels.grads import differentiable_via
   from colabfold_kernels import packed_attn as pa
