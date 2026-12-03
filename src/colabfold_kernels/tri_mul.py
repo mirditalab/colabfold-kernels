@@ -14,7 +14,7 @@ import jax, jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
-from colabfold_kernels.device import compute_capability, is_rocm, multiprocessor_count, shared_memory_limit
+from colabfold_kernels.device import HBM_CC, compute_capability, is_rocm, multiprocessor_count, shared_memory_limit
 from colabfold_kernels import layered, regcap
 from colabfold_kernels.transition import fast, ln_rows, ref_ln, sigmoid, tanh_sigmoid, unless_padding
 from colabfold_kernels.tri_flash import e4m3
@@ -167,7 +167,7 @@ def _ln_gdp_persistent(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps, blo
   M = x.shape[0]
   ci = wp.shape[1] // 2
   # the A100: 128 columns a program, x read once for both of a half's dots' 128 columns
-  width = 128 if compute_capability() == 80 else _PERSISTENT_WIDTH
+  width = 128 if compute_capability() in HBM_CC else _PERSISTENT_WIDTH
   groups = 2 * ci // width
   streams = max(1, min(pl.cdiv(M, block_m), multiprocessor_count() * _PERSISTENT_PER_SM // groups))
   def folded(wp, bp, wg, bg, ln_scale, ln_offset):
@@ -415,7 +415,7 @@ def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5
   chunk = None if epilogue_supported(K, ci, ci) else _STREAM[2]
   block_m, num_warps = (_STREAM[0], _STREAM[1]) if chunk else (block_m, 4)
   # (in a layer stack the fold is made once for every layer, not a launch a call: the persistent kernel from 8,192 rows)
-  small = compute_capability() == 80 and x.size // K < (SMALL_GDP if layered.stacked(wp) is None else 8192)
+  small = compute_capability() in HBM_CC and x.size // K < (SMALL_GDP if layered.stacked(wp) is None else 8192)
   if small and chunk is None and block_m == 64:
     # a small pair on the A100: the plain kernel, its LayerNorm inside - the persistent one's fold costs more there
     block_m = 32
@@ -597,7 +597,7 @@ def _epilogue(x_cm, act, params, extra, dtype, *, eps, block_m, num_warps, num_s
   ca, o = act.shape[1], params[2].shape[1]
   stream = not epilogue_supported(c, ca, o)
   maxnreg = None
-  if not stream and c == ca == o == 128 and block_m == 64 and num_warps == 4 and compute_capability() == 80:
+  if not stream and c == ca == o == 128 and block_m == 64 and num_warps == 4 and compute_capability() in HBM_CC:
     # AF2's triangle on the A100: the whole tile spills under any cap; in two column halves a 160 cap holds, more warps
     stream, chunk, num_stages, maxnreg = True, 64, 1, 160
     if m < 8_192:

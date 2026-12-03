@@ -13,7 +13,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
 from colabfold_kernels import layered
-from colabfold_kernels.device import ampere_or_newer, compute_capability, is_rocm, msa_ln_chain
+from colabfold_kernels.device import HBM_CC, ampere_or_newer, compute_capability, is_rocm, msa_ln_chain
 
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
 
@@ -199,7 +199,7 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
       # a single sequence's MSA: two kernels split over the weights' columns, where XLA ran five; keep as below
       return small.transition(xf, ln_scale, ln_offset, w1, b1, w2, b2, eps=eps, add_input=add_input).reshape(x.shape)
     return _xla_transition(xf, ln_scale, ln_offset, w1, b1, w2, b2, keep, eps=eps, add_input=add_input).reshape(x.shape)
-  sm80_128 = not rocm and compute_capability() == 80 and c == 128 and hdim % 128 == 0 and m <= 300_000
+  sm80_128 = not rocm and compute_capability() in HBM_CC and c == 128 and hdim % 128 == 0 and m <= 300_000
   # the A100 below 16,384 rows (a pair under ~128 residues): 64-row blocks and 128-column chunks fill more of the GPU
   sm80_small = sm80_128 and m < 16_384
   # mid-sized pairs on 64-row blocks without keep; with it (the model's call) 128 rows and f32 from 16,384 rows
@@ -210,7 +210,7 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
   # the A100 at 128 channels: 64-column chunks over 4 warps
   chunk = chunk or (64 if wide or sm80_128 else 32)
   # and at 256 (AF2's MSA): 4 warps
-  sm80_wide = wide and not rocm and compute_capability() == 80
+  sm80_wide = wide and not rocm and compute_capability() in HBM_CC
   num_warps = num_warps or (8 if wide and not sm80_wide else 4)
   # and its second dot accumulated in f16 from 16,384 rows (half the output tile's registers, same error); not at 128
   # channels (AF2's pair), where it is slower
@@ -224,7 +224,7 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
       functools.partial(_kernel, eps=eps, m=m, block_m=block_m, chunk=chunk, add_input=add_input, acc16=acc16,
                         keep=keep is not None, next_ln=emit,
                         # the A100 where a block's rows are 16,384 elements (AF2's MSA, its pair from 131,072 rows)
-                        reload=add_input and not rocm and compute_capability() == 80 and block_m * c >= 16_384),
+                        reload=add_input and not rocm and compute_capability() in HBM_CC and block_m * c >= 16_384),
       grid=(pl.cdiv(m, block_m),),
       in_specs=[rows, vec(c), vec(c),
                 pl.BlockSpec((c, hdim), lambda i: (0, 0)), vec(hdim),

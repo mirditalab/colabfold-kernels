@@ -17,6 +17,11 @@ def ampere_or_newer():
   return (compute_capability() or 0) >= 80
 
 
+# the A100's tile tables on the HBM cards (164-228 KB of shared memory): the H100 r261 -21%, r1044 -15%, r261 + MSA -7%;
+# B200/B300 compile-checked only; on sm_120 they lose 3-5% and on the L40S they are level
+HBM_CC = (80, 90, 100, 103)
+
+
 def msa_ln_chain():
   """The MSA output projection writing the transition's LayerNorm: r261 with MSA -10 to -23% on the A100, H100 and
   sm_120, +5% on the L40S (sm_89; sm_86 is the same GDDR class, not measured)."""
