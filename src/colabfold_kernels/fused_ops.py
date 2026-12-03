@@ -183,6 +183,19 @@ def packed_attention(global_config, dtype, key_dim, value_dim):
   return functools.partial(call, out_dtype=dtype, trim=global_config.get('trim_padding', False))
 
 
+def gated_values(global_config, dtype, rows, num_channel, num_out):
+  """-> f(x, None, None, wv, None, wg, bg, *, mode='gated', out_dtype) or None: (x @ wv) * sigmoid(x @ wg + bg) for a
+  few normed rows - a single sequence's MSA column attention, whose softmax over one key is 1 (small.ln_linear)."""
+  if not _pallas_half(global_config, dtype):
+    return None
+  from colabfold_kernels import small
+  from colabfold_kernels.grads import differentiable_via
+  if not small.supported(rows, num_channel, num_out):
+    return None
+  return functools.partial(differentiable_via(small.ln_linear, small.ref_ln_linear, nondiff=('mode', 'eps', 'out_dtype')),
+                           mode='gated')
+
+
 def transition(global_config, dtype, num_channel, num_intermediate):
   """-> f(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps) or None: the whole LN-MLP transition."""
   cc = _legacy_half(global_config, dtype)

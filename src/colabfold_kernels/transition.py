@@ -175,6 +175,10 @@ def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_sc
   if not rocm and compute_capability() == 80 and m * c <= SMALL_XLA and block_m is None and not emit:
     # a few row blocks stream the whole weights through one or two SMs: on the A100 cuBLAS's split GEMMs are 5-12x
     # faster below ~half a million elements (AF2's single-sequence MSA, small pairs). Same roundings as the kernel.
+    from colabfold_kernels import small
+    if small.supported(m, c, hdim) and x.dtype == w1.dtype == w2.dtype:
+      # a single sequence's MSA: two kernels split over the weights' columns, where XLA ran five; keep as below
+      return small.transition(xf, ln_scale, ln_offset, w1, b1, w2, b2, eps=eps, add_input=add_input).reshape(x.shape)
     return _xla_transition(xf, ln_scale, ln_offset, w1, b1, w2, b2, keep, eps=eps, add_input=add_input).reshape(x.shape)
   sm80_128 = not rocm and compute_capability() == 80 and c == 128 and hdim % 128 == 0 and m <= 300_000
   block_m = block_m or (64 if wide or rocm else 128)

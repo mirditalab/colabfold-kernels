@@ -342,6 +342,12 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
     # on an A100 at 256 channels, 32-row blocks stream 512 KB of weights each (2.16 GB at 512x264); writing the
     # normed rows directly in p_dtype (f16 for half_attention) lets cuBLAS run one native GEMM with no conversion pass
     dt = p_dtype or x.dtype
+    from colabfold_kernels import small
+    if small.supported(m, a, w.shape[0] * w.shape[2]) and slab is None:
+      # a single sequence's MSA: the LayerNorm and the projection in one kernel over the weights' columns (small.py),
+      # where a LayerNorm kernel and a GEMM ran
+      wk = layered.map(lambda t: jnp.moveaxis(t.astype(dt), 0, 1).reshape(a, -1), w)
+      return small.ln_linear(x, ln_scale, ln_offset, wk, out_dtype=dt), None
     y = pallas_layer_norm(x, ln_scale, ln_offset, eps=eps, out_dtype=dt)
     return jnp.dot(y, jnp.moveaxis(w.astype(dt), 0, 1).reshape(a, -1)), None
   # swept on the L40S at the triangle attention's 4 x 128 outputs: 30% over 64 rows x 4 warps; on the A100 128 x 8 is
