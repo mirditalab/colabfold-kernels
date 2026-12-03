@@ -17,6 +17,12 @@ def ampere_or_newer():
   return (compute_capability() or 0) >= 80
 
 
+def msa_ln_chain():
+  """The MSA output projection writing the transition's LayerNorm: r261 with MSA -10 to -23% on the A100, H100 and
+  sm_120, +5% on the L40S (sm_89; sm_86 is the same GDDR class, not measured)."""
+  return ampere_or_newer() and compute_capability() not in (86, 89)
+
+
 @functools.lru_cache(maxsize=None)
 def is_rocm():
   """True on an AMD GPU, where Triton tiles want other sizes than on NVIDIA."""
