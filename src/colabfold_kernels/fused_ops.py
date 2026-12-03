@@ -261,8 +261,15 @@ def trimul_epilogue(global_config, dtype):
   return differentiable_via(tri_mul.trimul_epilogue, tri_mul.ref_trimul_epilogue, nondiff=('eps',))
 
 
-def trimul_epilogue_ln(global_config, dtype):
-  """-> f(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, *, eps, add_input) or None."""
+def _tanh_gate(tanh_gate):
+  """tri_mul's tanh_gate where it was measured: the A100."""
+  from colabfold_kernels.device import compute_capability
+  return bool(tanh_gate) and compute_capability() == 80
+
+
+def trimul_epilogue_ln(global_config, dtype, tanh_gate=False):
+  """-> f(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, *, eps, add_input) or None.
+  tanh_gate: the caller's gate takes transition.tanh_sigmoid's error (AF2's)."""
   cc = _legacy_half(global_config, dtype)
   if cc is not None:
     from colabfold_kernels.grads import differentiable_via
@@ -275,11 +282,13 @@ def trimul_epilogue_ln(global_config, dtype):
     return None
   from colabfold_kernels.grads import differentiable_via
   from colabfold_kernels import tri_mul
-  return differentiable_via(tri_mul.trimul_epilogue_ln, tri_mul.ref_trimul_epilogue_ln, nondiff=('eps', 'add_input'))
+  fn = functools.partial(tri_mul.trimul_epilogue_ln, tanh_gate=True) if _tanh_gate(tanh_gate) else tri_mul.trimul_epilogue_ln
+  return differentiable_via(fn, tri_mul.ref_trimul_epilogue_ln, nondiff=('eps', 'add_input'))
 
 
-def ln_gated_dual_proj(global_config, dtype, num_channel, num_intermediate):
-  """-> f(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps) -> (left, right) channel major, or None."""
+def ln_gated_dual_proj(global_config, dtype, num_channel, num_intermediate, tanh_gate=False):
+  """-> f(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps) -> (left, right) channel major, or None.
+  tanh_gate: the caller's gate takes transition.tanh_sigmoid's error (AF2's)."""
   cc = _legacy_half(global_config, dtype)
   if cc is not None:
     from colabfold_kernels.grads import differentiable_via
@@ -300,7 +309,8 @@ def ln_gated_dual_proj(global_config, dtype, num_channel, num_intermediate):
           or tri_mul.stream_supported(num_channel, num_intermediate, widest=256)
           or tri_mul.tiled_supported(num_channel, num_intermediate)):
     return None
-  return differentiable_via(tri_mul.ln_gated_dual_proj, tri_mul.ref_ln_gdp, nondiff=('eps',))
+  fn = functools.partial(tri_mul.ln_gated_dual_proj, tanh_gate=True) if _tanh_gate(tanh_gate) else tri_mul.ln_gated_dual_proj
+  return differentiable_via(fn, tri_mul.ref_ln_gdp, nondiff=('eps',))
 
 
 def fp8_contraction(global_config, dtype, num_channel, num_intermediate, num_res):

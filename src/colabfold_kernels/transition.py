@@ -64,9 +64,21 @@ def swish(x):
   return x * sigmoid(x)
 
 
+def tanh_sigmoid(x):
+  """A sigmoid whose in-kernel form (fast) is 0.5 + 0.5 tanh(x / 2) on one tanh.approx.f32 (CUDA), |error| ~2.5e-4: for
+  a gate where that is below the rounding of what it gates (AF2's triangle multiplication), not one in the lower tail."""
+  return jax.nn.sigmoid(x)
+
+
+def _tanh_sigmoid(x):
+  if is_rocm():
+    return jax.nn.sigmoid(x)
+  return _ptx("tanh.approx.f32", x.astype(jnp.float32) * 0.5) * 0.5 + 0.5
+
+
 def fast(activation):
   """The in-kernel form of a sigmoid or swish activation; any other passes through."""
-  return {jax.nn.sigmoid: sigmoid, jax.nn.swish: swish}.get(activation, activation)
+  return {jax.nn.sigmoid: sigmoid, jax.nn.swish: swish, tanh_sigmoid: _tanh_sigmoid}.get(activation, activation)
 
 
 def ref_ln(xf, scale, offset, eps):
