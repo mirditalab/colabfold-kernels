@@ -26,10 +26,10 @@ _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
 
 @layered.jit(static_argnames=(
     "sm_scale", "column", "block_q", "block_k", "num_warps", "num_stages", "half", "out_dtype", "group", "trim",
-    "maxnreg"))
+    "maxnreg", "bias_ready"))
 def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, column=False, block_q=None,
                      block_k=None, num_warps=4, num_stages=None, half=None, out_dtype=None, group=None, trim=False,
-                     maxnreg=None):
+                     maxnreg=None, bias_ready=False):
   """p [X, Y, G, H, D] (G = 3, or 4 with a gate); bias [H, Sq, Sk] or None; kmask [batch, Sk] bool;
   gate_bias [H, D] when G == 4. Rows: batch X, sequence Y; column: batch Y, sequence X.
   kv [X, Y, 2, H, D], the k and v slots in e4m3, leaves p with q and the gate: both dots then run e4m3.
@@ -37,7 +37,9 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   The output is out_dtype, else p's. group: batches a q block runs adjacent (see the grid), 0 for none; by default 16
   once the bias outgrows half the L2, else none.
   trim: skip what padding costs (see trim_limits): a row's key blocks past its last unmasked key, and every query past
-  the last token any row lets through; those queries and rows with no unmasked key give zeros."""
+  the last token any row lets through; those queries and rows with no unmasked key give zeros.
+  bias_ready: the bias comes [H, Sq, bias_stride(Sk)] in the half softmax's own form (f16, times -log2 e, the padding
+  columns unwritten), as ln_projection's bias_rows writes it: no conversion pass over it here."""
   kmask, lead, limits = split_kmask(kmask)
   X, Y, G, H, D = p.shape
   rocm = is_rocm()
@@ -92,10 +94,13 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   if biased:
     # every batch re-reads the bias, most of the kernel's L2 traffic: rows padded to 128 bytes keep a key block's
     # slice of it from straddling one more 32-byte sector (1,048 keys: 15% slower unpadded)
-    sp = -(-s // 64) * 64
-    bias = ((bias.astype(jnp.float32) * -LOG2E).astype(jnp.float16) if half else
-            (bias.astype(jnp.float32) * LOG2E).astype(p.dtype) if log2_bias else bias.astype(p.dtype))
-    bias = jnp.pad(bias, ((0, 0), (0, 0), (0, sp - s)))
+    sp = bias_stride(s)
+    if bias_ready:
+      assert half and bias.dtype == jnp.float16 and bias.shape[-1] == sp, (half, bias.dtype, bias.shape, sp)
+    else:
+      bias = ((bias.astype(jnp.float32) * -LOG2E).astype(jnp.float16) if half else
+              (bias.astype(jnp.float32) * LOG2E).astype(p.dtype) if log2_bias else bias.astype(p.dtype))
+      bias = jnp.pad(bias, ((0, 0), (0, 0), (0, sp - s)))
     in_specs.append(pl.BlockSpec((None, block_q, sp), at(lambda i, h, j: (h, i, 0))))
     args.append(bias)
   in_specs.append(pl.BlockSpec((None, s), at(lambda i, h, j: (j, 0))))
@@ -189,11 +194,18 @@ def ref_packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, c
   return ref_trimmed(o, kmask, column) if trim else o
 
 
+def bias_stride(s):
+  """The key stride of packed_attention's bias over s keys: rows padded to 128 bytes."""
+  return -(-s // 64) * 64
+
+
 def attention_via(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, column=False, attention, out_dtype=None,
-                  trim=False):
+                  trim=False, bias_ready=False):
   """packed_attention through a differentiable heads-major attention(q, k, v, mask_bias, bias, scale):
   the backward's reference, so the backward runs that kernel's backward."""
   kmask = split_kmask(kmask)[0]
+  if bias_ready:
+    bias = bias[..., :kmask.shape[1]].astype(jnp.float32) / -LOG2E
   p = p if kv is None else unsplit_kv(p, kv)
   pp = jnp.swapaxes(p, 0, 1) if column else p
   q, k, v = (jnp.swapaxes(pp[:, :, i], 1, 2) for i in range(3))
@@ -238,7 +250,7 @@ def ln_projection_supported(a, n=None):
 
 
 def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, heads, f8_slots, f8_scales, keep, slab,
-                    bias_dot):
+                    bias_dot, bias_rows=None):
   # refs: w [slots, a, n] if slots, wb [a, heads padded] (bias_dot) or [heads, a] if heads, keep [block_m] if keep, then
   # the outputs in the same order, the e4m3 one last
   refs = list(refs)
@@ -250,7 +262,11 @@ def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, hea
   b_ref = refs.pop(0) if heads else None
   p8_ref = refs.pop(0) if f8_slots else None
   rows = (pl.program_id(0) * block_m + jnp.arange(block_m)) < m
-  hm = (jnp.arange(b_ref.shape[0]) < heads) if heads and bias_dot else None
+  hm = (jnp.arange(wb_ref.shape[1]) < heads) if heads and bias_dot else None
+  bias_at = None
+  if bias_rows is not None:
+    r = pl.program_id(0) * block_m + jnp.arange(block_m)
+    bias_at = (r // bias_rows[0]) * bias_rows[1] + r % bias_rows[0]
   bias_rows = None if hm is None else hm[:, None] & rows[None, :]
   outs = [r for r in (p_ref, p8_ref) if r is not None]
 
@@ -274,7 +290,12 @@ def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, hea
     if heads and bias_dot:
       wbt = plgpu.load(wb_ref.at[...], mask=hm[None, :], other=0.0)
       b = _dot(y, wbt).T
-      plgpu.store(b_ref, b.astype(b_ref.dtype), mask=bias_rows)
+      if bias_at is None:
+        plgpu.store(b_ref, b.astype(b_ref.dtype), mask=bias_rows)
+      else:
+        # b_ref the whole [heads, X * stride] bias in packed_attention's form: this block's rows at their (x, y) places
+        plgpu.store(b_ref.at[jnp.arange(b.shape[0])[:, None], bias_at[None, :]],
+                    (b.astype(jnp.float32) * -LOG2E).astype(b_ref.dtype), mask=bias_rows)
     for h in range(0 if bias_dot else heads):
       b = jnp.sum(y.astype(jnp.float32) * wb_ref[h][None, :].astype(jnp.float32), axis=1)
       plgpu.store(b_ref.at[h], b.astype(b_ref.dtype), mask=rows)
@@ -282,16 +303,20 @@ def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, hea
   def padding():  # rows keep leaves out: zeros
     for o in outs:
       plgpu.store(o, jnp.zeros(o.shape, jnp.float32).astype(o.dtype), mask=rows[:, None])
-    if b_ref is not None:
+    if b_ref is not None and bias_at is not None:
+      plgpu.store(b_ref.at[jnp.arange(wb_ref.shape[1])[:, None], bias_at[None, :]],
+                  jnp.zeros((wb_ref.shape[1], block_m), b_ref.dtype), mask=bias_rows)
+    elif b_ref is not None:
       plgpu.store(b_ref, jnp.zeros(b_ref.shape, b_ref.dtype), mask=rows[None, :] if hm is None else bias_rows)
 
   unless_padding(keep_ref, rows, compute, padding)
 
 
 @layered.jit(static_argnames=("eps", "block_m", "num_warps", "num_stages", "f8_slots", "f8_scales",
-                                             "p_dtype", "slab"))
+                                             "p_dtype", "slab", "bias_rows"))
 def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None, *, eps=1e-5, block_m=None,
-                  num_warps=None, num_stages=None, f8_slots=(), f8_scales=None, p_dtype=None, slab=None):
+                  num_warps=None, num_stages=None, f8_slots=(), f8_scales=None, p_dtype=None, slab=None,
+                  bias_rows=None):
   """LN(x) projected by each slot of w and by wb, from one read of x [M, a].
 
   w [G, a, n] gives p [M, G*n], the packed projection; wb [a, h] gives the bias channel-major [h, M].
@@ -302,6 +327,8 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   zero everywhere nothing.
   slab (m, seg, stride), static, and start, int32 [1]: x is the whole pair and M the slab's m rows slab_index maps, read
   in place (a slab of triangle attention's batch, no copy of it).
+  bias_rows (Y, stride): the M rows are [X, Y]; the bias comes [h, X * stride] in packed_attention's bias_ready form,
+  each x's Y values at the start of its stride (bias_stride), so the attention makes no pass over it.
   """
   f8_scales = f8_scales or (1.0,) * len(f8_slots)
   m, a = x.shape
@@ -348,8 +375,14 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
     bh = max(16, 1 << (heads - 1).bit_length()) if bias_dot else heads
     in_specs.append(pl.BlockSpec((a, bh) if bias_dot else (heads, a), lambda i: (0, 0)))
     args.append(wb if bias_dot else layered.map(jnp.transpose, wb))
-    out_specs.append(pl.BlockSpec((bh, block_m), lambda i: (0, i)))
-    out_shape.append(jax.ShapeDtypeStruct((heads, m), x.dtype))
+    if bias_rows is not None:
+      assert bias_dot and m % bias_rows[0] == 0, (cc, m, bias_rows)
+      shape = (heads, m // bias_rows[0] * bias_rows[1])
+      out_specs.append(pl.BlockSpec(shape, lambda i: (0, 0)))
+      out_shape.append(jax.ShapeDtypeStruct(shape, jnp.float16))
+    else:
+      out_specs.append(pl.BlockSpec((bh, block_m), lambda i: (0, i)))
+      out_shape.append(jax.ShapeDtypeStruct((heads, m), x.dtype))
   if keep is not None:
     in_specs.append(pl.BlockSpec((block_m,), lambda i: (i,)))
     args.append(keep.reshape(m))
@@ -362,7 +395,7 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   out = layered.pallas_call(
       functools.partial(_ln_proj_kernel, eps=eps, m=m, block_m=block_m, slots=slots, heads=heads,
                         f8_slots=f8_slots, f8_scales=f8_scales, keep=keep is not None, bias_dot=bias_dot,
-                        slab=None if slab is None else slab[1:]),
+                        slab=None if slab is None else slab[1:], bias_rows=bias_rows),
       grid=(pl.cdiv(m, block_m),),
       in_specs=in_specs,
       out_specs=out_specs,
@@ -377,7 +410,13 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
 
 
 def ref_ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None, *, eps=1e-5, f8_slots=(),
-                      f8_scales=None, p_dtype=None, slab=None):
+                      f8_scales=None, p_dtype=None, slab=None, bias_rows=None):
+  if bias_rows is not None:
+    out = ref_ln_projection(x, ln_scale, ln_offset, w, wb, keep, start, eps=eps, f8_slots=f8_slots,
+                            f8_scales=f8_scales, p_dtype=p_dtype, slab=slab)
+    sy, sp = bias_rows
+    b = (out[1].reshape(out[1].shape[0], -1, sy) * -LOG2E).astype(jnp.float16)
+    return (out[0], jnp.pad(b, ((0, 0), (0, 0), (0, sp - sy))).reshape(b.shape[0], -1), *out[2:])
   x = x if slab is None else slab_rows(x, start, slab)
   y = ref_ln(x.astype(jnp.float32), ln_scale, ln_offset, eps)
   b = None if wb is None else (y @ wb.astype(jnp.float32)).T
