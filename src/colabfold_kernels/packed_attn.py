@@ -19,14 +19,17 @@ from colabfold_kernels.device import compute_capability, is_rocm, l2_cache_size
 from colabfold_kernels.transition import ln_rows, ref_ln, unless_padding
 from colabfold_kernels.tri_flash import LOG2E, NEG, _chunks, _kernel, _pow2_tile, e4m3, fp8_supported
 from colabfold_kernels.tri_mul import pallas_layer_norm
+from colabfold_kernels import regcap
 
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
 
 
 @functools.partial(jax.jit, static_argnames=(
-    "sm_scale", "column", "block_q", "block_k", "num_warps", "num_stages", "half", "out_dtype", "group", "trim"))
+    "sm_scale", "column", "block_q", "block_k", "num_warps", "num_stages", "half", "out_dtype", "group", "trim",
+    "maxnreg"))
 def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, column=False, block_q=None,
-                     block_k=None, num_warps=4, num_stages=None, half=None, out_dtype=None, group=None, trim=False):
+                     block_k=None, num_warps=4, num_stages=None, half=None, out_dtype=None, group=None, trim=False,
+                     maxnreg=None):
   """p [X, Y, G, H, D] (G = 3, or 4 with a gate); bias [H, Sq, Sk] or None; kmask [batch, Sk] bool;
   gate_bias [H, D] when G == 4. Rows: batch X, sequence Y; column: batch Y, sequence X.
   kv [X, Y, 2, H, D], the k and v slots in e4m3, leaves p with q and the gate: both dots then run e4m3.
@@ -117,6 +120,7 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
       out_shape=jax.ShapeDtypeStruct((X, Y, H, D), out_dtype or p.dtype),
       compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=num_stages),
       name="packed_attention",
+      **regcap.metadata(maxnreg),
   )(*args)
 
 
