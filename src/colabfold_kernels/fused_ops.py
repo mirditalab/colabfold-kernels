@@ -202,6 +202,31 @@ def transition(global_config, dtype, num_channel, num_intermediate):
   return differentiable_via(t.fused_transition, t.ref_transition, nondiff=('eps', 'add_input'))
 
 
+def transition_ln(global_config, dtype, num_channel, num_intermediate, rows):
+  """-> f(x, ln_scale, ln_offset, w1, b1, w2, b2, next_scale, next_offset, keep=None, *, eps, ln_dtype) ->
+  (x + transition(x), LN(that)) or None, where the transition's own kernel runs (transition.emits_ln)."""
+  if not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None:
+    return None
+  from colabfold_kernels import transition as t
+  from colabfold_kernels.grads import differentiable_via
+  if not (t.supported(num_channel, num_intermediate) and t.emits_ln(num_channel, num_intermediate, rows)):
+    return None
+  return differentiable_via(t.fused_transition_ln, t.ref_transition_ln, nondiff=('eps', 'ln_dtype'))
+
+
+def split_transition(global_config, dtype, num_channel, num_intermediate, rows):
+  """-> (f(x, y, w1, b1, w2, b2, keep=None, *, eps), f_ln(..., next_scale, next_offset, keep=None, *, eps, ln_dtype))
+  or None: the transition on y = LN(x) the module before emitted, where transition.split_supported."""
+  if not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None:
+    return None
+  from colabfold_kernels import transition as t
+  from colabfold_kernels.grads import differentiable_via
+  if not t.split_supported(num_channel, num_intermediate, rows):
+    return None
+  return (differentiable_via(t.split_transition, t.ref_split_transition, nondiff=('eps',)),
+          differentiable_via(t.split_transition_ln, t.ref_split_transition_ln, nondiff=('eps', 'ln_dtype')))
+
+
 def glu_transition(global_config, dtype, num_channel, num_intermediate):
   """-> f(x, ln_scale, ln_offset, wa, wb, wo, keep=None, *, eps, add_input) or None: AF3's whole swish-GLU transition."""
   if not _pallas_half(global_config, dtype):
@@ -367,6 +392,18 @@ def output_projection(global_config, dtype, num_input, num_output):
   return differentiable_via(pa.output_projection, pa.ref_output_projection, nondiff=('slab',))
 
 
+def output_projection_ln(global_config, dtype, num_input, num_output):
+  """-> f(o, w, b, residual, ln_scale, ln_offset, keep=None, *, eps, ln_dtype) -> (out, LN(out)) or None: the output
+  projection emitting the next module's LayerNorm (Pallas on CUDA, from sm_80)."""
+  if not _pallas_half(global_config, dtype) or _legacy_cc(global_config) is not None:
+    return None
+  from colabfold_kernels.grads import differentiable_via
+  from colabfold_kernels import packed_attn as pa
+  if not pa.output_projection_supported(num_input, num_output):
+    return None
+  return differentiable_via(pa.output_projection_ln, pa.ref_output_projection_ln, nondiff=('eps', 'ln_dtype'))
+
+
 def opm_update(global_config, dtype, num_inner, num_output):
   """-> f(lhs, t, bias, norm, residual=None, *, eps) or None: the shallow outer product mean's whole pair update."""
   cc = _legacy_half(global_config, dtype)
@@ -427,8 +464,9 @@ def layer_norm(global_config, dtype):
     va = _volta()
     if va.ops_available(cc):
       return differentiable_layer_norm(va.volta_layer_norm)
+  # f16 too where no legacy kernel took it (AF2's recycled pair comes back f16: without, it is upcast whole first)
   if (global_config.get('kernel_backend', 'pallas') == 'pallas'
-      and dtype in (jnp.bfloat16, jnp.float32)):
+      and dtype in (jnp.bfloat16, jnp.float32, jnp.float16)):
     from colabfold_kernels.tri_mul import pallas_layer_norm
     return differentiable_layer_norm(pallas_layer_norm)
   return None

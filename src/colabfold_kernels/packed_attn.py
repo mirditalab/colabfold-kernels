@@ -390,12 +390,15 @@ def ref_ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=
   return (flat(half), b, flat(f8_slots) * scale) if f8_slots else (flat(half), b)
 
 
-def _out_proj_kernel(o_ref, w_ref, b_ref, *rest, m, block_m, block_k, residual, keep, slab):
+def _out_proj_kernel(o_ref, w_ref, b_ref, *rest, m, block_m, block_k, residual, keep, slab, ln=False, eps=1e-5):
+  # ln: the LayerNorm's scale and offset follow, and a second output takes LN(out) from the rows in registers
   rest = list(rest)
   r_ref = rest.pop(0) if residual else None
   keep_ref = rest.pop(0) if keep else None
   start_ref = rest.pop(0) if slab else None
-  out_ref, = rest
+  s_ref, o_ln_ref = (rest.pop(0), rest.pop(0)) if ln else (None, None)
+  out_ref = rest.pop(0)
+  y_ref = rest.pop(0) if ln else None
   # a slab's rows of the whole residual and output, in place
   at = (lambda ref: ref) if slab is None else (lambda ref: ref.at[_slab_index(start_ref, slab, block_m)])
   rows = (pl.program_id(0) * block_m + jnp.arange(block_m)) < m
@@ -410,11 +413,19 @@ def _out_proj_kernel(o_ref, w_ref, b_ref, *rest, m, block_m, block_k, residual, 
     out = jax.lax.fori_loop(0, o_ref.shape[1] // block_k, body, acc) + b_ref[...][None, :].astype(jnp.float32)
     if r_ref is not None:
       out = out + plgpu.load(at(r_ref), mask=rows[:, None], other=0.0).astype(jnp.float32)
-    plgpu.store(at(out_ref), out.astype(out_ref.dtype), mask=rows[:, None])
+    m_out = out.astype(out_ref.dtype)
+    plgpu.store(at(out_ref), m_out, mask=rows[:, None])
+    if y_ref is not None:
+      plgpu.store(y_ref, ln_rows(m_out.astype(jnp.float32), s_ref, o_ln_ref, eps).astype(y_ref.dtype),
+                  mask=rows[:, None])
 
   def padding():  # rows keep leaves out: zeros, or the residual, which the aliased output holds already
     if r_ref is None:
       plgpu.store(out_ref, jnp.zeros(out_ref.shape, out_ref.dtype), mask=rows[:, None])
+    if y_ref is not None:
+      kept = jnp.zeros(out_ref.shape, jnp.float32) if r_ref is None else plgpu.load(
+          r_ref, mask=rows[:, None], other=0.0).astype(jnp.float32)
+      plgpu.store(y_ref, ln_rows(kept, s_ref, o_ln_ref, eps).astype(y_ref.dtype), mask=rows[:, None])
 
   unless_padding(keep_ref, rows, compute, padding)
 
@@ -466,6 +477,47 @@ def output_projection(o, w, b, residual=None, keep=None, start=None, *, block_m=
       name="output_projection",
       weights=(1, 2),
   )(o, w, b, *extra)
+
+
+@layered.jit(static_argnames=("eps", "ln_dtype", "block_m", "num_warps", "num_stages"))
+def output_projection_ln(o, w, b, residual, ln_scale, ln_offset, keep=None, *, eps=1e-5, ln_dtype=None, block_m=None,
+                         num_warps=None, num_stages=None):
+  """output_projection's (o w + b + residual, in the residual's buffer) and LN(that) in ln_dtype from the same rows:
+  the next module's LayerNorm without a pass of its own."""
+  m, k = o.shape
+  c = w.shape[1]
+  block_k = min(k, 64)
+  cc = compute_capability()
+  few_m = cc == 80 and c == 256 and m < 1024
+  block_m = block_m or (16 if few_m else 64)
+  num_warps = num_warps or 4
+  # (the A100 at 256 channels, with keep: three stages 2-3% over two)
+  num_stages = num_stages or (3 if few_m or (cc == 80 and c == 256) else 2)
+  rows = pl.BlockSpec((block_m, c), lambda i: (i, 0))
+  vec = pl.BlockSpec((c,), lambda i: (0,))
+  extra, specs = [residual], [rows]
+  if keep is not None:
+    extra.append(keep.reshape(m))
+    specs.append(pl.BlockSpec((block_m,), lambda i: (i,)))
+  return layered.pallas_call(
+      functools.partial(_out_proj_kernel, m=m, block_m=block_m, block_k=block_k, residual=True, keep=keep is not None,
+                        slab=None, ln=True, eps=eps),
+      grid=(pl.cdiv(m, block_m),),
+      in_specs=[pl.BlockSpec((block_m, k), lambda i: (i, 0)), pl.BlockSpec((k, c), lambda i: (0, 0)), vec] + specs
+               + [vec, vec],
+      out_specs=[rows, rows],
+      out_shape=[jax.ShapeDtypeStruct(residual.shape, residual.dtype),
+                 jax.ShapeDtypeStruct(residual.shape, ln_dtype or residual.dtype)],
+      input_output_aliases={3: 0},
+      compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=num_stages),
+      name="output_projection",
+      weights=(1, 2, 3 + len(extra), 4 + len(extra)),
+  )(o, w, b, *extra, ln_scale, ln_offset)
+
+
+def ref_output_projection_ln(o, w, b, residual, ln_scale, ln_offset, keep=None, *, eps=1e-5, ln_dtype=None):
+  out = ref_output_projection(o, w, b, residual)
+  return out.astype(residual.dtype), ref_ln(out, ln_scale, ln_offset, eps).astype(ln_dtype or residual.dtype)
 
 
 def ref_output_projection(o, w, b, residual=None, keep=None, start=None, *, slab=None):

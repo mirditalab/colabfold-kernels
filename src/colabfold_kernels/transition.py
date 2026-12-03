@@ -76,8 +76,14 @@ def ref_ln(xf, scale, offset, eps):
   return (xf - mean) * jax.lax.rsqrt(var + eps) * scale + offset
 
 
-def _kernel(x_ref, s_ref, o_ref_ln, w1_ref, b1_ref, w2_ref, b2_ref, *refs, eps, m, block_m, chunk, add_input):
-  keep_ref, o_ref = refs if len(refs) == 2 else (None,) + refs
+def _kernel(x_ref, s_ref, o_ref_ln, w1_ref, b1_ref, w2_ref, b2_ref, *refs, eps, m, block_m, chunk, add_input,
+            keep=False, next_ln=False):
+  # next_ln: a LayerNorm's scale and offset follow, and a second output takes LN(the output) from the rows in registers
+  refs = list(refs)
+  keep_ref = refs.pop(0) if keep else None
+  ns_ref, no_ref = (refs.pop(0), refs.pop(0)) if next_ln else (None, None)
+  o_ref = refs.pop(0)
+  y_ref = refs.pop(0) if next_ln else None
   rows = (pl.program_id(0) * block_m + jnp.arange(block_m)) < m
 
   def compute():
@@ -96,11 +102,19 @@ def _kernel(x_ref, s_ref, o_ref_ln, w1_ref, b1_ref, w2_ref, b2_ref, *refs, eps, 
     out = acc + b2_ref[...][None, :].astype(jnp.float32)
     if add_input:
       out = out + x
-    plgpu.store(o_ref, out.astype(o_ref.dtype), mask=rows[:, None])
+    rounded = out.astype(o_ref.dtype)
+    plgpu.store(o_ref, rounded, mask=rows[:, None])
+    if y_ref is not None:
+      plgpu.store(y_ref, ln_rows(rounded.astype(jnp.float32), ns_ref, no_ref, eps).astype(y_ref.dtype),
+                  mask=rows[:, None])
 
   def padding():  # a block keep marks nowhere: zeros; with add_input the output is x's buffer, which holds x already
     if not add_input:
       plgpu.store(o_ref, jnp.zeros(o_ref.shape, o_ref.dtype), mask=rows[:, None])
+    if y_ref is not None:
+      kept = (plgpu.load(x_ref, mask=rows[:, None], other=0.0).astype(jnp.float32) if add_input
+              else jnp.zeros(o_ref.shape, jnp.float32))
+      plgpu.store(y_ref, ln_rows(kept, ns_ref, no_ref, eps).astype(y_ref.dtype), mask=rows[:, None])
 
   unless_padding(keep_ref, rows, compute, padding)
 
@@ -110,9 +124,41 @@ def supported(c, hdim):
   return c & (c - 1) == 0 and 16 <= c <= (128 if is_rocm() else 256) and hdim % 64 == 0
 
 
-@layered.jit(static_argnames=("eps", "add_input", "block_m", "chunk", "num_warps", "num_stages"))
+def emits_ln(c, hdim, m):
+  """Whether fused_transition_ln's kernel is the one fused_transition runs: AF2's MSA transition past SMALL_XLA."""
+  return not is_rocm() and compute_capability() == 80 and c == 256 and hdim % 64 == 0 and m * c > SMALL_XLA
+
+
+@functools.partial(jax.jit, static_argnames=("eps", "ln_dtype"))
+def fused_transition_ln(x, ln_scale, ln_offset, w1, b1, w2, b2, next_scale, next_offset, keep=None, *, eps=1e-5,
+                        ln_dtype=None):
+  """(x + transition(x), LN(that) in ln_dtype): the next module's LayerNorm from the same rows in registers, where it
+  is a pass of its own (AF2's next row attention). For the shapes emits_ln names."""
+  return fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep, eps=eps, add_input=True,
+                          next_ln=(next_scale, next_offset, jnp.dtype(ln_dtype or x.dtype).name))
+
+
+def ref_transition_ln(x, ln_scale, ln_offset, w1, b1, w2, b2, next_scale, next_offset, keep=None, *, eps=1e-5,
+                      ln_dtype=None):
+  out = ref_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep, eps=eps, add_input=True).astype(x.dtype)
+  return out, ref_ln(out.astype(jnp.float32), next_scale, next_offset, eps).astype(ln_dtype or x.dtype)
+
+
 def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1e-5, add_input=False, block_m=None,
-                     chunk=None, num_warps=None, num_stages=None):
+                     chunk=None, num_warps=None, num_stages=None, next_ln=None):
+  """fused_transition's jitted body takes next_ln's arrays apart from its static dtype."""
+  if next_ln is None:
+    return _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep, eps=eps, add_input=add_input,
+                             block_m=block_m, chunk=chunk, num_warps=num_warps, num_stages=num_stages)
+  return _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep, next_ln[0], next_ln[1], eps=eps,
+                           add_input=add_input, block_m=block_m, chunk=chunk, num_warps=num_warps,
+                           num_stages=num_stages, ln_dtype=next_ln[2])
+
+
+@layered.jit(static_argnames=("eps", "add_input", "block_m", "chunk", "num_warps", "num_stages", "ln_dtype"))
+def _fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, next_scale=None, next_offset=None, *, eps=1e-5,
+                      add_input=False, block_m=None, chunk=None, num_warps=None, num_stages=None,
+                      ln_dtype=None):
   """x [..., C]; ln_scale/ln_offset [C]; w1 [C, H]; b1 [H]; w2 [H, C]; b2 [C]. Returns x's shape.
 
   add_input returns x + transition(x), the residual update, from the tile already loaded.
@@ -125,6 +171,11 @@ def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1
   m = xf.shape[0]
   # swept on sm_120 and gfx1151: the fp32 [block_m, C] accumulator lives in registers
   wide, rocm = c > 128, is_rocm()
+  emit = next_scale is not None
+  if not rocm and compute_capability() == 80 and m * c <= SMALL_XLA and block_m is None and not emit:
+    # a few row blocks stream the whole weights through one or two SMs: on the A100 cuBLAS's split GEMMs are 5-12x
+    # faster below ~half a million elements (AF2's single-sequence MSA, small pairs). Same roundings as the kernel.
+    return _xla_transition(xf, ln_scale, ln_offset, w1, b1, w2, b2, keep, eps=eps, add_input=add_input).reshape(x.shape)
   sm80_128 = not rocm and compute_capability() == 80 and c == 128 and hdim % 128 == 0 and m <= 300_000
   block_m = block_m or (64 if wide or rocm else 128)
   chunk = chunk or (64 if wide else 128 if sm80_128 else 32)
@@ -132,22 +183,133 @@ def fused_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1
   num_stages = num_stages or (1 if wide or rocm or sm80_128 else 2)
   assert c & (c - 1) == 0 and 16 <= c <= 256 and hdim % 64 == 0, (c, hdim)
   vec = lambda n: pl.BlockSpec((n,), lambda i: (0,))
+  rows = pl.BlockSpec((block_m, c), lambda i: (i, 0))
+  n_in = 7 + (keep is not None) + 2 * emit
   out = layered.pallas_call(
-      functools.partial(_kernel, eps=eps, m=m, block_m=block_m, chunk=chunk, add_input=add_input),
+      functools.partial(_kernel, eps=eps, m=m, block_m=block_m, chunk=chunk, add_input=add_input,
+                        keep=keep is not None, next_ln=emit),
       grid=(pl.cdiv(m, block_m),),
-      in_specs=[pl.BlockSpec((block_m, c), lambda i: (i, 0)), vec(c), vec(c),
+      in_specs=[rows, vec(c), vec(c),
                 pl.BlockSpec((c, hdim), lambda i: (0, 0)), vec(hdim),
                 pl.BlockSpec((hdim, c), lambda i: (0, 0)), vec(c)]
-           + ([] if keep is None else [pl.BlockSpec((block_m,), lambda i: (i,))]),
-      out_specs=pl.BlockSpec((block_m, c), lambda i: (i, 0)),
-      out_shape=jax.ShapeDtypeStruct((m, c), x.dtype),
+           + ([] if keep is None else [pl.BlockSpec((block_m,), lambda i: (i,))])
+           + ([vec(c), vec(c)] if emit else []),
+      out_specs=[rows, rows] if emit else rows,
+      out_shape=([jax.ShapeDtypeStruct((m, c), x.dtype), jax.ShapeDtypeStruct((m, c), jnp.dtype(ln_dtype))] if emit
+                 else jax.ShapeDtypeStruct((m, c), x.dtype)),
       input_output_aliases={0: 0} if add_input else {},
       compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=num_stages),
       name="fused_transition",
       # (the LayerNorms and both linears: read from the stack's parameters inside a layer stack)
-      weights=(1, 2, 3, 4, 5, 6),
-  )(xf, ln_scale, ln_offset, w1, b1, w2, b2, *([] if keep is None else [keep.reshape(m)]))
-  return out.reshape(x.shape)
+      weights=(1, 2, 3, 4, 5, 6) + ((n_in - 2, n_in - 1) if emit else ()),
+  )(xf, ln_scale, ln_offset, w1, b1, w2, b2, *([] if keep is None else [keep.reshape(m)]),
+    *([next_scale, next_offset] if emit else []))
+  return (out[0].reshape(x.shape), out[1].reshape(x.shape)) if emit else out.reshape(x.shape)
+
+
+def split_supported(c, hdim, m):
+  """Whether split_transition is the form to run: AF2's MSA transition from SPLIT_ROWS rows. The caller
+  then has LN(x) made by the module before (output_projection_ln)."""
+  return not is_rocm() and compute_capability() == 80 and c == 256 and hdim == 1024 and m >= SPLIT_ROWS
+
+
+def _relu_proj_kernel(h_ref, b1_ref, w2_ref, b2_ref, *refs, eps, m, block_m, chunk, keep=False, next_ln=False):
+  # split_transition's second half: x + ReLU(h + b1) w2 + b2, h streamed chunk columns at a time; x's buffer the output
+  refs = list(refs)
+  keep_ref = refs.pop(0) if keep else None
+  ns_ref, no_ref = (refs.pop(0), refs.pop(0)) if next_ln else (None, None)
+  _, o_ref = refs.pop(0), refs.pop(0)
+  y_ref = refs.pop(0) if next_ln else None
+  rows = (pl.program_id(0) * block_m + jnp.arange(block_m)) < m
+
+  def emit(out):
+    if y_ref is not None:
+      plgpu.store(y_ref, ln_rows(out, ns_ref, no_ref, eps).astype(y_ref.dtype), mask=rows[:, None])
+
+  def compute():
+    def body(k, acc):
+      ks = pl.ds(pl.multiple_of(k * chunk, chunk), chunk)
+      h = plgpu.load(h_ref.at[:, ks], mask=rows[:, None], other=0.0).astype(jnp.float32)
+      h = jnp.maximum(h + b1_ref[ks][None, :].astype(jnp.float32), 0.0).astype(w2_ref.dtype)
+      return acc + _dot(h, w2_ref[ks, :])
+
+    acc = jax.lax.fori_loop(0, h_ref.shape[1] // chunk, body, jnp.zeros((block_m, w2_ref.shape[1]), jnp.float32))
+    out = acc + b2_ref[...][None, :].astype(jnp.float32)
+    out = out + plgpu.load(o_ref, mask=rows[:, None], other=0.0).astype(jnp.float32)
+    rounded = out.astype(o_ref.dtype)
+    plgpu.store(o_ref, rounded, mask=rows[:, None])
+    emit(rounded.astype(jnp.float32))
+
+  def padding():  # a block keep marks nowhere: the output's buffer holds x already
+    emit(plgpu.load(o_ref, mask=rows[:, None], other=0.0).astype(jnp.float32))
+
+  unless_padding(keep_ref, rows, compute, padding)
+
+
+def split_transition(x, y, w1, b1, w2, b2, keep=None, *, eps=1e-5):
+  """x + ReLU(y w1 + b1) w2 + b2 for y = LN(x) made already: the first projection a cuBLAS GEMM, the rest one kernel
+  (bound by the hidden activation's traffic). keep as fused_transition's."""
+  return _split_transition(x, y, w1, b1, w2, b2, keep, eps=eps)
+
+
+def split_transition_ln(x, y, w1, b1, w2, b2, next_scale, next_offset, keep=None, *, eps=1e-5, ln_dtype=None):
+  """split_transition's (x + transition(x), LN(that) in ln_dtype), as fused_transition_ln's."""
+  return _split_transition(x, y, w1, b1, w2, b2, keep, next_scale, next_offset, eps=eps,
+                           ln_dtype=jnp.dtype(ln_dtype or x.dtype).name)
+
+
+@functools.partial(jax.jit, static_argnames=("eps", "ln_dtype"))
+def _split_transition(x, y, w1, b1, w2, b2, keep=None, next_scale=None, next_offset=None, *, eps=1e-5, ln_dtype=None):
+  c, hdim = w1.shape
+  xf = x.reshape(-1, c)
+  m = xf.shape[0]
+  emit = next_scale is not None
+  # f16 for the GEMM and its result (cuBLAS's fp16 kernel; 2% over bf16), the second dot accumulated in f32
+  h = jnp.dot(y.reshape(m, c).astype(jnp.float16), w1.astype(jnp.float16))
+  block_m, chunk = 64, 64
+  vec = lambda n: pl.BlockSpec((n,), lambda i: (0,))
+  rows = pl.BlockSpec((block_m, c), lambda i: (i, 0))
+  out = pl.pallas_call(
+      functools.partial(_relu_proj_kernel, eps=eps, m=m, block_m=block_m, chunk=chunk, keep=keep is not None,
+                        next_ln=emit),
+      grid=(pl.cdiv(m, block_m),),
+      in_specs=[pl.BlockSpec((block_m, hdim), lambda i: (i, 0)), vec(hdim), pl.BlockSpec((hdim, c), lambda i: (0, 0)),
+                vec(c)]
+           + ([] if keep is None else [pl.BlockSpec((block_m,), lambda i: (i,))])
+           + ([vec(c), vec(c)] if emit else []) + [rows],
+      out_specs=[rows, rows] if emit else rows,
+      out_shape=([jax.ShapeDtypeStruct((m, c), x.dtype), jax.ShapeDtypeStruct((m, c), jnp.dtype(ln_dtype))] if emit
+                 else jax.ShapeDtypeStruct((m, c), x.dtype)),
+      input_output_aliases={4 + (keep is not None) + 2 * emit: 0},
+      # three stages: faster than two at AF2's MSA sizes
+      compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=3),
+      name="relu_projection",
+  )(h, b1, w2, b2, *([] if keep is None else [keep.reshape(m)]), *([next_scale, next_offset] if emit else []), xf)
+  return (out[0].reshape(x.shape), out[1].reshape(x.shape)) if emit else out.reshape(x.shape)
+
+
+def ref_split_transition(x, y, w1, b1, w2, b2, keep=None, *, eps=1e-5):
+  """float32 reference."""
+  f = lambda a: a.astype(jnp.float32)
+  return f(x) + jax.nn.relu(f(y) @ f(w1) + f(b1)) @ f(w2) + f(b2)
+
+
+def ref_split_transition_ln(x, y, w1, b1, w2, b2, next_scale, next_offset, keep=None, *, eps=1e-5, ln_dtype=None):
+  out = ref_split_transition(x, y, w1, b1, w2, b2, keep, eps=eps).astype(x.dtype)
+  return out, ref_ln(out.astype(jnp.float32), next_scale, next_offset, eps).astype(ln_dtype or x.dtype)
+
+
+SMALL_XLA = 1 << 19
+SPLIT_ROWS = 16_384
+
+
+def _xla_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep, *, eps, add_input):
+  xf = x.astype(jnp.float32)
+  y = ref_ln(xf, ln_scale, ln_offset, eps).astype(w1.dtype)
+  h = jax.nn.relu(jnp.dot(y, w1, preferred_element_type=jnp.float32) + b1.astype(jnp.float32)).astype(w2.dtype)
+  # keep: the kernel computes a live block's rows whatever keep says, and padding rows only feed masked work
+  out = jnp.dot(h, w2, preferred_element_type=jnp.float32) + b2.astype(jnp.float32)
+  return (out + xf if add_input else out).astype(x.dtype)
 
 
 def ref_transition(x, ln_scale, ln_offset, w1, b1, w2, b2, keep=None, *, eps=1e-5, add_input=False):
