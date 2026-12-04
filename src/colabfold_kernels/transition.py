@@ -390,7 +390,8 @@ def _glu_kernel(x_ref, s_ref, o_ref_ln, wa_ref, wb_ref, wo_ref, *refs, eps, m, b
 
 def _glu_tiled_runs(c, hdim):
   # past 256 channels (swept on sm_120; gfx1201 3.8-5x XLA, level with the fused kernel at 512)
-  return 256 < c <= 512 and c % 32 == 0 and hdim % 128 == 0
+  # and at 256 on sm_120 (22-33% faster from 256 to 825 tokens; unmeasured elsewhere)
+  return (256 < c or c == 256 and compute_capability() == 120) and c <= 512 and c % 32 == 0 and hdim % 128 == 0
 
 
 def glu_supported(c, hdim):

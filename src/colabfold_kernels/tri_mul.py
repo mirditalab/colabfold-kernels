@@ -14,7 +14,8 @@ import jax, jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
-from colabfold_kernels.device import HBM_CC, compute_capability, is_rocm, multiprocessor_count, shared_memory_limit
+from colabfold_kernels.device import (HBM_CC, compute_capability, is_rocm, l2_cache_size, multiprocessor_count,
+                                      shared_memory_limit)
 from colabfold_kernels import layered, regcap
 from colabfold_kernels.transition import fast, ln_rows, ref_ln, sigmoid, tanh_sigmoid, unless_padding
 from colabfold_kernels.tri_flash import e4m3
@@ -194,9 +195,36 @@ def _fold(w, scale, offset, b, dtype):
                         offset.astype(jnp.float32) @ w.astype(jnp.float32) + b.astype(jnp.float32)])
 
 
-def _row_stats(x, axis, eps):
-  """[mean, 1 / sigma] of x's rows over `axis` in float32, [2, M]: a folded LN's statistics, one read of x in XLA, so
-  the tiled kernels' K loops are only MMAs (gathered there, every column tile repeated them and ran 1.5x slower)."""
+def _row_stats_kernel(x_ref, *refs, m, block_m, axis, eps):
+  keep_ref, st_ref = refs if len(refs) == 2 else (None,) + refs
+  span = pl.ds(pl.multiple_of(pl.program_id(0) * block_m, block_m), block_m)
+  rows = pl.program_id(0) * block_m + jnp.arange(block_m) < m
+  live = rows  # rows keep leaves out read as zeros, but are still written
+  if keep_ref is not None:
+    live = rows & (plgpu.load(keep_ref.at[span], mask=rows, other=0) > 0)
+  x = (plgpu.load(x_ref.at[span, :], mask=live[:, None], other=0.0) if axis == 1
+       else plgpu.load(x_ref.at[:, span], mask=live[None, :], other=0.0)).astype(jnp.float32)
+  mean = jnp.mean(x, axis)
+  d = x - jnp.expand_dims(mean, axis)
+  plgpu.store(st_ref.at[0, span], mean, mask=rows)
+  plgpu.store(st_ref.at[1, span], jax.lax.rsqrt(jnp.mean(d * d, axis) + eps), mask=rows)
+
+
+def _row_stats(x, axis, eps, keep=None):
+  """[mean, 1 / sigma] of x's rows over `axis` in float32, [2, M]: a folded LN's statistics, one read of x, so
+  the tiled kernels' K loops are only MMAs (gathered there, every column tile repeated them and ran 1.5x slower).
+  keep [M]: rows it leaves out (<= 0) count as zeros."""
+  k = x.shape[axis]
+  if compute_capability() == 120 and k & (k - 1) == 0 and 16 <= k <= 512 and x.size > 2 ** 25:
+    # sm_120: one kernel, 1.4-3.6x XLA from 550 tokens (77M elements), 15-25% slower at 256 (17M); keep read in it
+    m, block_m = x.shape[1 - axis], 8192 // k
+    return pl.pallas_call(
+        functools.partial(_row_stats_kernel, m=m, block_m=block_m, axis=axis, eps=eps),
+        grid=(pl.cdiv(m, block_m),), out_shape=jax.ShapeDtypeStruct((2, m), jnp.float32),
+        compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1), name="row_stats",
+    )(x, *([] if keep is None else [keep]))
+  if keep is not None:
+    x = jnp.where(jnp.expand_dims(keep, axis) > 0, x, 0)
   xf = x.astype(jnp.float32)
   mean = xf.mean(axis)
   return jnp.stack([mean, jax.lax.rsqrt(jnp.mean(jnp.square(xf - jnp.expand_dims(mean, axis)), axis) + eps)])
@@ -274,7 +302,8 @@ def _ln_gdp_tiled(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps):
   M, K = x.shape
   ci = wp.shape[1] // 2
   block_m, block_n = _TILED
-  cols_outer = K > 320  # swept at N = 384: rows outer at 320 channels, columns outer at 448
+  # swept at N = 384: rows outer at 320 channels, columns outer at 448; on sm_120 also past its L2 (102 / 132 MB)
+  cols_outer = K > 320 or compute_capability() == 120 and x.nbytes > (l2_cache_size() or x.nbytes)
   (wp_s, fp), (wg_s, fg) = _fold(wp, ln_scale, ln_offset, bp, x.dtype), _fold(wg, ln_scale, ln_offset, bg, x.dtype)
   return pl.pallas_call(
       functools.partial(_ln_gdp_tiled_kernel, activation=jax.nn.sigmoid, m=M, k=K, ci=ci, block_m=block_m,
@@ -672,8 +701,9 @@ def _epilogue_tiled_kernel(x_ref, a_ref, sx_ref, sa_ref, wo_ref, wg_ref, fo_ref,
 
 def _epilogue_tiled_supported(c, ca, o):
   # at 256 channels and N = 768 the streamed epilogue is faster (1.5 against 1.75 ms); untuned on ROCm
-  return (all(w % 64 == 0 for w in (c, ca, o)) and not all(w & (w - 1) == 0 and w <= 256 for w in (c, ca, o))
-          and not is_rocm())
+  # but not on sm_120 with its one-kernel statistics (550 tokens 0.87 against 1.10 ms, 825: 1.75 against 2.36)
+  return (all(w % 64 == 0 for w in (c, ca, o)) and not is_rocm()
+          and (compute_capability() == 120 or not all(w & (w - 1) == 0 and w <= 256 for w in (c, ca, o))))
 
 
 def _epilogue_tiled(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, keep, *, eps, add_input):
@@ -684,7 +714,7 @@ def _epilogue_tiled(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, w
   (wg_s, fg) = layered.map(lambda w, s, f, b: _fold(w, s, f, b, x.dtype), wg, in_scale, in_offset, bg)
   keep = jnp.ones((m,), x.dtype) if keep is None else keep.reshape(m)
   # the product's statistics over what the kernel reads: rows keep leaves out as zeros
-  sx = _row_stats(jnp.where(keep[None, :] > 0, x_cm, 0), 0, eps)
+  sx = _row_stats(x_cm, 0, eps, keep)
   return layered.pallas_call(
       functools.partial(_epilogue_tiled_kernel, m=m, c=c, ca=ca, block_m=_TILED[0], block_n=_TILED[1], block_k=64,
                         add_input=add_input),
