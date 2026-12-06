@@ -425,6 +425,43 @@ def gated_dual_proj(x, wp, bp, wg, bg, mask, *, block_m=None, split=False,
   return left[:M], right[:M]
 
 
+# Compute capabilities where a 256-channel pair's triangle kernels are a LayerNorm kernel, cuBLAS GEMMs and XLA's
+# element-wise fusion instead. H100, 256 channels (ESMFold2, Chai-1, Protenix-2): ln_gated_dual_proj 711 -> 339 us at
+# 495 tokens and 2,737 -> 1,280 at 991; trimul_epilogue_ln 618 -> 384 and 2,359 -> 1,422 (the tiled epilogue: 674, 2,526)
+WIDE_GEMM_CC = (90,)
+
+
+def _gemm_form(channels):
+  return channels == 256 and compute_capability() in WIDE_GEMM_CC
+
+
+def _ln_gdp_gemm(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps):
+  """ln_gated_dual_proj's flat form [M, K] -> left, right [ci, M]: both projections in one GEMM of the normed rows."""
+  from colabfold_kernels.packed_attn import pallas_layer_norm
+  ci = wp.shape[1] // 2
+  y = pallas_layer_norm(x, ln_scale, ln_offset, eps=eps, out_dtype=x.dtype)
+  pg = jnp.dot(y, jnp.concatenate([wp, wg], axis=1).astype(x.dtype))
+  # (one element-wise pass and one transposed write, then the two sides cut out of it: as two passes that each wrote
+  #  its side channel-major XLA made separate convert and transpose kernels, 430 against 400 ms for a 495-token
+  #  ESMFold2 fold)
+  out = ((pg[:, :2 * ci].astype(jnp.float32) + bp.astype(jnp.float32))
+         * jax.nn.sigmoid(pg[:, 2 * ci:].astype(jnp.float32) + bg.astype(jnp.float32))
+         * jnp.maximum(mask, 0).astype(jnp.float32)[:, None]).astype(x.dtype).T
+  return out[:ci], out[ci:]
+
+
+def _epilogue_gemm(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, keep, *, eps, add_input):
+  """trimul_epilogue_ln as two LayerNorm kernels, two GEMMs and one element-wise pass."""
+  from colabfold_kernels.packed_attn import pallas_layer_norm
+  if keep is not None:  # the product read as zeros where keep leaves a row out, as the kernels read it
+    x_cm = jnp.where(keep.reshape(1, -1) > 0, x_cm, 0)
+  y = pallas_layer_norm(x_cm.T, ln_scale, ln_offset, eps=eps, out_dtype=x.dtype)
+  a = pallas_layer_norm(x, in_scale, in_offset, eps=eps, out_dtype=x.dtype)
+  out = jnp.dot(y, wo.astype(x.dtype)).astype(jnp.float32) + bo.astype(jnp.float32)
+  out = out * jax.nn.sigmoid(jnp.dot(a, wg.astype(x.dtype)).astype(jnp.float32) + bg.astype(jnp.float32))
+  return (out + x.astype(jnp.float32) if add_input else out).astype(x.dtype)
+
+
 @layered.jit(static_argnames=("eps", "block_m", "fp8", "transpose", "pad", "tanh_gate"))
 def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5, block_m=64, fp8=False,
                        transpose=False, pad=1, tanh_gate=False):
@@ -440,6 +477,9 @@ def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5
   activation = tanh_sigmoid if tanh_gate else jax.nn.sigmoid
   K = x.shape[-1]
   ci = wp.shape[1] // 2
+  if _gemm_form(K) and not fp8 and (x.ndim == 2 or not transpose and pad == 1):
+    left, right = _ln_gdp_gemm(x.reshape(-1, K), ln_scale, ln_offset, wp, bp, wg, bg, mask.reshape(-1), eps=eps)
+    return left.reshape(ci, *x.shape[:-1]), right.reshape(ci, *x.shape[:-1])
   # past 128 channels the weights stream by output column
   chunk = None if epilogue_supported(K, ci, ci) else _STREAM[2]
   block_m, num_warps = (_STREAM[0], _STREAM[1]) if chunk else (block_m, 4)
@@ -735,6 +775,9 @@ def trimul_epilogue_ln(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo
   tanh_gate: the gate's sigmoid as transition.tanh_sigmoid (the whole-tile kernel).
   """
   c, ca, o = x_cm.shape[0], x.shape[1], wo.shape[1]
+  if _gemm_form(ca) and c == ca == o:
+    return _epilogue_gemm(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, keep, eps=eps,
+                          add_input=add_input)
   if not (epilogue_supported(c, ca, o) or stream_supported(c, ca, o) or _epilogue_tiled_supported(c, ca, o)):
     return ref_trimul_epilogue_ln(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, keep, eps=eps,
                                   add_input=add_input).astype(x.dtype)
