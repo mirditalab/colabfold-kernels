@@ -428,7 +428,7 @@ def gated_dual_proj(x, wp, bp, wg, bg, mask, *, block_m=None, split=False,
 # Compute capabilities where a 256-channel pair's triangle kernels are a LayerNorm kernel, cuBLAS GEMMs and XLA's
 # element-wise fusion instead. H100, 256 channels (ESMFold2, Chai-1, Protenix-2): ln_gated_dual_proj 711 -> 339 us at
 # 495 tokens and 2,737 -> 1,280 at 991; trimul_epilogue_ln 618 -> 384 and 2,359 -> 1,422 (the tiled epilogue: 674, 2,526)
-WIDE_GEMM_CC = (90,)
+WIDE_GEMM_CC = (80, 90)
 
 
 def _gemm_form(channels):
