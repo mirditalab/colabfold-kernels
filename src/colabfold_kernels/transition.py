@@ -388,13 +388,13 @@ def _glu_kernel(x_ref, s_ref, o_ref_ln, wa_ref, wb_ref, wo_ref, *refs, eps, m, b
   unless_padding(keep_ref, rows, compute, padding)
 
 
-GLU_TILED_256 = (90, 120)
+GLU_TILED_256 = (80, 90, 120)
 
 
 def _glu_tiled_runs(c, hdim):
   # past 256 channels (swept on sm_120; gfx1201 3.8-5x XLA, level with the fused kernel at 512)
   # and at 256 on sm_120 (22-33% faster from 256 to 825 tokens; unmeasured elsewhere)
-  # and at 256 on the H100: 512 tokens 3,489 -> 1,344 us, 991 tokens 13.0 -> 5.4 ms (the fused kernel's 32-row blocks
+  # and at 256 on the H100 (512 tokens 3,489 -> 1,344 us, 991 tokens 13.0 -> 5.4 ms) and the A100 (4,930 -> 2,906 us): the fused kernel's 32-row blocks
   # each stream the three weights); at 128 channels the fused kernel stays ahead there (380 against 564 us)
   return ((256 < c or c == 256 and compute_capability() in GLU_TILED_256) and c <= 512 and c % 32 == 0
           and hdim % 128 == 0)
