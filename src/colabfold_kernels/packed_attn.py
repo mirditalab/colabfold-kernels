@@ -23,6 +23,7 @@ from colabfold_kernels import layered, regcap
 
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
 SLOT_LOOP = True
+WIDE_SPLIT = True
 GEMM_KEEP = True
 
 
@@ -391,19 +392,26 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   m = x.shape[0] if slab is None else slab[0]
   # keep only promises zeros in row blocks it leaves out entirely, and LN-projected padding rows are masked downstream
   # by every caller: the GEMM path takes keep too
-  if (ampere_or_newer() and a == 256 and w is not None and wb is None and not f8_slots and (keep is None or GEMM_KEEP)
-      and block_m is None and num_warps is None and num_stages is None):
+  # ...and with the bias heads too (a 256-channel pair's triangle attention: Chai-1, Protenix-2) on the HBM cards: the
+  # slots through the GEMM below and the heads from this kernel alone. H100, 512 tokens, 4 x 256 outputs and 4 heads:
+  # 1,168 us as one kernel (32-row blocks, each streaming the weights), 319 us split
+  split_bias = (wb is not None and cc in HBM_CC and slab is None and bias_rows is None and WIDE_SPLIT)
+  if (ampere_or_newer() and a == 256 and w is not None and (wb is None or split_bias) and not f8_slots
+      and (keep is None or GEMM_KEEP) and block_m is None and num_warps is None and num_stages is None):
     # on an A100 at 256 channels, 32-row blocks stream 512 KB of weights each (2.16 GB at 512x264); writing the
     # normed rows directly in p_dtype (f16 for half_attention) lets cuBLAS run one native GEMM with no conversion pass
     dt = p_dtype or x.dtype
     from colabfold_kernels import small
-    if small.supported(m, a, w.shape[0] * w.shape[2]) and slab is None:
+    if small.supported(m, a, w.shape[0] * w.shape[2]) and slab is None and wb is None:
       # a single sequence's MSA: the LayerNorm and the projection in one kernel over the weights' columns (small.py),
       # where a LayerNorm kernel and a GEMM ran
       wk = layered.map(lambda t: jnp.moveaxis(t.astype(dt), 0, 1).reshape(a, -1), w)
       return small.ln_linear(x, ln_scale, ln_offset, wk, out_dtype=dt), None
     y = pallas_layer_norm(x, ln_scale, ln_offset, eps=eps, out_dtype=dt)
-    return jnp.dot(y, jnp.moveaxis(w.astype(dt), 0, 1).reshape(a, -1)), None
+    bias = None
+    if wb is not None:
+      bias = ln_projection(x, ln_scale, ln_offset, None, wb, keep, eps=eps)[1]
+    return jnp.dot(y, jnp.moveaxis(w.astype(dt), 0, 1).reshape(a, -1)), bias
   # swept on the L40S at the triangle attention's 4 x 128 outputs: 30% over 64 rows x 4 warps; on the A100 128 x 8 is
   # 1.15-2.08x over 64 x 4 up to 128 channels, 32 x 4 1.15x at 256 (where 64 x 4 is 2.4x slower); on sm_120 at 128 channels
   # 64 x 8 is 1.39x over 32 x 8 at 1,024 tokens (1.45 -> 1.04 ms) and 1.37x at 512 (weights re-read from L2 per block)
