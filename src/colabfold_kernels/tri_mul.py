@@ -215,9 +215,13 @@ def _row_stats(x, axis, eps, keep=None):
   the tiled kernels' K loops are only MMAs (gathered there, every column tile repeated them and ran 1.5x slower).
   keep [M]: rows it leaves out (<= 0) count as zeros."""
   k = x.shape[axis]
-  if compute_capability() == 120 and k & (k - 1) == 0 and 16 <= k <= 512 and x.size > 2 ** 25:
+  cc = compute_capability()
+  if k & (k - 1) == 0 and 16 <= k <= 512 and (cc == 120 and x.size > 2 ** 25 or cc == 80 and x.size > 2 ** 24):
     # sm_120: one kernel, 1.4-3.6x XLA from 550 tokens (77M elements), 15-25% slower at 256 (17M); keep read in it
-    m, block_m = x.shape[1 - axis], 8192 // k
+    # the A100: 1.7-1.8x XLA's two passes at 256 and 512 channels (384 and 512 tokens: rows 132 -> 75, 215 -> 119,
+    # 394 -> 214 us; channel-major 138 -> 81, 221 -> 123, 410 -> 253, in float32 393 -> 216), wider row blocks for
+    # the channel-major read
+    m, block_m = x.shape[1 - axis], (16384 if cc == 80 and axis == 0 else 8192) // k
     return pl.pallas_call(
         functools.partial(_row_stats_kernel, m=m, block_m=block_m, axis=axis, eps=eps),
         grid=(pl.cdiv(m, block_m),), out_shape=jax.ShapeDtypeStruct((2, m), jnp.float32),
