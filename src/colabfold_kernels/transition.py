@@ -457,9 +457,43 @@ def _glu_tiled(x, ln_scale, ln_offset, wa, wb, wo, keep, *, eps, add_input, acti
       grid=(pl.cdiv(m, bm), hdim // bn), out_shape=jax.ShapeDtypeStruct((m, hdim), x.dtype),
       compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=stages), name="glu_transition_up",
   )(xf, _row_stats(xf, 1, eps), wa_s, wb_s, fa, fb, *([] if keep is None else [keep.reshape(m)]))
+  down = _down_residual_tiles(c) if add_input else None
+  if down is not None:
+    return _down_residual(h, wo.astype(x.dtype), xf, down).reshape(x.shape)
   # in x's dtype with the residual added after, as the unfused transition rounds: XLA folds the add into the GEMM
   out = jnp.dot(h, wo.astype(x.dtype))
   return (xf + out if add_input else out).reshape(x.shape)
+
+
+def _down_residual_tiles(c):
+  """(block_m, block_n, block_k, warps, stages) of _down_residual where it beats cuBLAS and XLA's add, or None. In a fold
+  the residual is read by the LN statistics and the first projection too, so XLA cannot fold the add into the GEMM
+  and it is a pass of its own. us a call at 512 tokens, hidden 4 c, cuBLAS + add -> this: A100 256 channels 771 ->
+  696, 512: 2,612 -> 2,306 (384: 1,532 -> 2,228, not taken); H100 behind at every width (256: 258 -> 294)."""
+  return (128, 256, 64, 8, 4) if compute_capability() == 80 and c in (256, 512) else None
+
+
+def _down_residual_kernel(h_ref, w_ref, x_ref, o_ref, *, block_k, k):
+  def body(t, acc):
+    ks = pl.ds(pl.multiple_of(t * block_k, block_k), block_k)
+    return acc + _dot(h_ref[:, ks], w_ref[ks, :])
+
+  acc = jax.lax.fori_loop(0, k // block_k, body, jnp.zeros(o_ref.shape, jnp.float32))
+  o_ref[...] = (acc + x_ref[...].astype(jnp.float32)).astype(o_ref.dtype)
+
+
+def _down_residual(h, wo, xf, tiles):
+  """xf + h wo as one tiled GEMM, the residual added in its epilogue."""
+  bm, bn, bk, warps, stages = tiles
+  m, k = h.shape
+  c = wo.shape[1]
+  return pl.pallas_call(
+      functools.partial(_down_residual_kernel, block_k=bk, k=k), grid=(pl.cdiv(m, bm), c // bn),
+      in_specs=[pl.BlockSpec((bm, k), lambda i, j: (i, 0)), pl.BlockSpec((k, bn), lambda i, j: (0, j)),
+                pl.BlockSpec((bm, bn), lambda i, j: (i, j))],
+      out_specs=pl.BlockSpec((bm, bn), lambda i, j: (i, j)), out_shape=jax.ShapeDtypeStruct(xf.shape, xf.dtype),
+      compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=stages), name="glu_transition_down",
+  )(h, wo, xf)
 
 
 @functools.partial(jax.jit, static_argnames=("eps", "add_input", "activation", "block_m", "chunk", "num_warps",
