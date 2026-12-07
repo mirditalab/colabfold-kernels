@@ -220,6 +220,32 @@ def _row_stats_kernel(x_ref, *refs, m, block_m, axis, eps):
   plgpu.store(st_ref.at[1, span], jax.lax.rsqrt(jnp.mean(d * d, axis) + eps), mask=rows)
 
 
+def _row_stats_chunked_kernel(x_ref, *refs, m, k, block_m, block_k, eps):
+  # _row_stats_kernel's row read at a width that is not a power of two: the channels block_k at a time, the mean in
+  # one pass over them and the variance in a second (the block stays in L1 between the two)
+  keep_ref, st_ref = refs if len(refs) == 2 else (None,) + refs
+  span = pl.ds(pl.multiple_of(pl.program_id(0) * block_m, block_m), block_m)
+  rows = pl.program_id(0) * block_m + jnp.arange(block_m) < m
+
+  def chunk(t):
+    ks = pl.ds(pl.multiple_of(t * block_k, block_k), block_k)
+    return plgpu.load(x_ref.at[span, ks], mask=rows[:, None], other=0.0).astype(jnp.float32)
+
+  zero = jnp.zeros((block_m,), jnp.float32)
+  mean = jax.lax.fori_loop(0, k // block_k, lambda t, s: s + jnp.sum(chunk(t), 1), zero) / k
+
+  def square(t, s):
+    d = chunk(t) - mean[:, None]
+    return s + jnp.sum(d * d, 1)
+
+  var = jax.lax.fori_loop(0, k // block_k, square, zero) / k
+  if keep_ref is not None:  # a row keep leaves out: zeros' statistics
+    kf = (plgpu.load(keep_ref.at[span], mask=rows, other=0) > 0).astype(jnp.float32)
+    mean, var = mean * kf, var * kf
+  plgpu.store(st_ref.at[0, span], mean, mask=rows)
+  plgpu.store(st_ref.at[1, span], jax.lax.rsqrt(var + eps), mask=rows)
+
+
 def _row_stats(x, axis, eps, keep=None):
   """[mean, 1 / sigma] of x's rows over `axis` in float32, [2, M]: a folded LN's statistics, one read of x, so
   the tiled kernels' K loops are only MMAs (gathered there, every column tile repeated them and ran 1.5x slower).
@@ -240,6 +266,17 @@ def _row_stats(x, axis, eps, keep=None):
     return pl.pallas_call(
         functools.partial(_row_stats_kernel, m=m, block_m=block_m, axis=axis, eps=eps),
         grid=(pl.cdiv(m, block_m),), out_shape=jax.ShapeDtypeStruct((2, m), jnp.float32),
+        compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1), name="row_stats",
+    )(x, *([] if keep is None else [keep]))
+  if axis == 1 and cc in (80, 90) and k % 64 == 0 and 64 < k <= 512 and x.size > 2 ** 24:
+    # the other widths of a wide pair (OpenDDE's 384, Mol-1's 320 and 448), rows only: 16-row blocks, 64 channels at a
+    # time. 512 tokens, us a call, XLA / this: A100 306 / 190 at 384, 261 / 154 at 320, 355 / 215 at 448; H100 126 / 78,
+    # 107 / 65, 142 / 91. XLA's two passes also each recomputed what x was made from (a residual sum ahead of the
+    # transition: 3.0 ms a block where these 0.3 were expected). Channel-major the kernel was level with XLA.
+    m = x.shape[0]
+    return pl.pallas_call(
+        functools.partial(_row_stats_chunked_kernel, m=m, k=k, block_m=16, block_k=64, eps=eps),
+        grid=(pl.cdiv(m, 16),), out_shape=jax.ShapeDtypeStruct((2, m), jnp.float32),
         compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1), name="row_stats",
     )(x, *([] if keep is None else [keep]))
   if keep is not None:
