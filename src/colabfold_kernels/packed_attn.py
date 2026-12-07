@@ -158,10 +158,20 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   if gated:
     in_specs += [q_spec(gs), pl.BlockSpec((None, dk), at(lambda i, h, j: (h, 0)))]
     args += [p, gate_bias]
+  # The A100's half path (from the A100 pull request, colabfold-kernels#7): P.V accumulated in f16 and the row maximum
+  # taken in f32; the row sum's dot one tensor-core tile wide; the last q block, which holds s % block_q queries and
+  # costs a whole block's time, on a narrow tile when they fit half block_q or less; the last key tile 16 keys wide
+  # when s % block_k fit. Triangle attention at 522 residues: 561 -> 307 ms of a 1,306 ms AlphaFold 2 fold.
+  a100_half = bool(half) and not rocm and not fp8 and compute_capability() == 80
+  tail = s % block_q
+  narrow = max(16, 1 << (tail - 1).bit_length()) if a100_half and tail else None
+  narrow = (narrow, block_k) if narrow and narrow <= block_q // 2 else None
   return layered.pallas_call(
       functools.partial(_kernel, sm_scale=sm_scale, block_q=block_q, block_k=block_k, sq=s, d=D,
                         chunks=chunks, gated=gated, fp8=fp8, prefix=True, half=half, group=group or 1, trim=trim,
-                        log2_bias=log2_bias, biased=biased),
+                        log2_bias=log2_bias, biased=biased, acc16=a100_half, max32=a100_half,
+                        sum_cols=8 if a100_half else 16, narrow=narrow,
+                        tail_k=16 if a100_half and block_k > 16 and 0 < s % block_k <= 16 else None),
       grid=grid,
       in_specs=in_specs,
       out_specs=o_spec,
