@@ -216,7 +216,10 @@ def _row_stats(x, axis, eps, keep=None):
   keep [M]: rows it leaves out (<= 0) count as zeros."""
   k = x.shape[axis]
   cc = compute_capability()
-  if k & (k - 1) == 0 and 16 <= k <= 512 and (cc == 120 and x.size > 2 ** 25 or cc == 80 and x.size > 2 ** 24):
+  # (the A100: not the channel-major read with keep - at 512 tokens XLA's 219 us against 283 at 256 channels, 407
+  #  against 399 at 512 and 1,524 on this block size)
+  if k & (k - 1) == 0 and 16 <= k <= 512 and (cc == 120 and x.size > 2 ** 25
+                                              or cc == 80 and x.size > 2 ** 24 and (axis == 1 or keep is None)):
     # sm_120: one kernel, 1.4-3.6x XLA from 550 tokens (77M elements), 15-25% slower at 256 (17M); keep read in it
     # the A100: 1.7-1.8x XLA's two passes at 256 and 512 channels (384 and 512 tokens: rows 132 -> 75, 215 -> 119,
     # 394 -> 214 us; channel-major 138 -> 81, 221 -> 123, 410 -> 253, in float32 393 -> 216), wider row blocks for
