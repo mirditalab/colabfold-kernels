@@ -24,6 +24,8 @@ from colabfold_kernels import layered, regcap
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
 SLOT_LOOP = True
 WIDE_SPLIT = True
+# compute capabilities whose half-precision attention takes the narrow-tile options below
+HALF_TUNED_CC = (80, 90)
 GEMM_KEEP = True
 
 
@@ -162,7 +164,7 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   # taken in f32; the row sum's dot one tensor-core tile wide; the last q block, which holds s % block_q queries and
   # costs a whole block's time, on a narrow tile when they fit half block_q or less; the last key tile 16 keys wide
   # when s % block_k fit. Triangle attention at 522 residues: 561 -> 307 ms of a 1,306 ms AlphaFold 2 fold.
-  a100_half = bool(half) and not rocm and not fp8 and compute_capability() == 80
+  a100_half = bool(half) and not rocm and not fp8 and compute_capability() in HALF_TUNED_CC
   tail = s % block_q
   narrow = max(16, 1 << (tail - 1).bit_length()) if a100_half and tail else None
   narrow = (narrow, block_k) if narrow and narrow <= block_q // 2 else None
