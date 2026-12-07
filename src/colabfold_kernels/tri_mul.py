@@ -202,6 +202,16 @@ def _row_stats_kernel(x_ref, *refs, m, block_m, axis, eps):
   live = rows  # rows keep leaves out read as zeros, but are still written
   if keep_ref is not None:
     live = rows & (plgpu.load(keep_ref.at[span], mask=rows, other=0) > 0)
+  if axis == 0 and keep_ref is not None:
+    # channel-major: keep applied to the statistics, not in the load's mask - a mask that varies along the
+    # contiguous axis made the load 2.3x slower (512 tokens at 256 channels on an A100: 289 against 126 us)
+    x = plgpu.load(x_ref.at[:, span], mask=rows[None, :], other=0.0).astype(jnp.float32)
+    kf = live.astype(jnp.float32)
+    mean = jnp.mean(x, 0) * kf
+    d = x - mean[None, :]
+    plgpu.store(st_ref.at[0, span], mean, mask=rows)
+    plgpu.store(st_ref.at[1, span], jax.lax.rsqrt(jnp.mean(d * d, 0) * kf + eps), mask=rows)
+    return
   x = (plgpu.load(x_ref.at[span, :], mask=live[:, None], other=0.0) if axis == 1
        else plgpu.load(x_ref.at[:, span], mask=live[None, :], other=0.0)).astype(jnp.float32)
   mean = jnp.mean(x, axis)
@@ -216,17 +226,17 @@ def _row_stats(x, axis, eps, keep=None):
   keep [M]: rows it leaves out (<= 0) count as zeros."""
   k = x.shape[axis]
   cc = compute_capability()
-  # (the A100: not the channel-major read with keep - at 512 tokens XLA's 219 us against 283 at 256 channels, 407
-  #  against 399 at 512 and 1,524 on this block size)
+  # (the channel-major read with keep too, keep applied to the statistics: on an A100 at 512 tokens 126 us against
+  #  XLA's 226 at 256 channels, 72 against 130 at 128)
   if k & (k - 1) == 0 and 16 <= k <= 512 and (cc == 120 and x.size > 2 ** 25
-                                              or cc in (80, 90) and x.size > 2 ** 24 and (axis == 1 or keep is None)):
+                                              or cc in (80, 90) and x.size > 2 ** 24):
     # sm_120: one kernel, 1.4-3.6x XLA from 550 tokens (77M elements), 15-25% slower at 256 (17M); keep read in it
     # the A100: 1.7-1.8x XLA's two passes at 256 and 512 channels (384 and 512 tokens: rows 132 -> 75, 215 -> 119,
     # 394 -> 214 us; channel-major 138 -> 81, 221 -> 123, 410 -> 253, in float32 393 -> 216), wider row blocks for
     # the channel-major read
     # (the H100 the same way: 512 tokens, rows 89 -> 50 and 160 -> 87 us at 256 and 512 channels, channel-major
     #  95 -> 54 and 167 -> 136)
-    m, block_m = x.shape[1 - axis], (16384 if cc in (80, 90) and axis == 0 else 8192) // k
+    m, block_m = x.shape[1 - axis], (max(16384 // k, 64) if cc in (80, 90) and axis == 0 else 8192 // k)
     return pl.pallas_call(
         functools.partial(_row_stats_kernel, m=m, block_m=block_m, axis=axis, eps=eps),
         grid=(pl.cdiv(m, block_m),), out_shape=jax.ShapeDtypeStruct((2, m), jnp.float32),
