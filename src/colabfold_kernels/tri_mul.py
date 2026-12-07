@@ -512,6 +512,11 @@ def _ln_gdp_gemm(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps):
   from colabfold_kernels.packed_attn import pallas_layer_norm
   ci = wp.shape[1] // 2
   y = pallas_layer_norm(x, ln_scale, ln_offset, eps=eps, out_dtype=x.dtype)
+  if compute_capability() == 90 and x.dtype in (jnp.bfloat16, jnp.float16):
+    # Hopper: the gate in the GEMM's epilogue (hopper_gdp), not a pass of its own over the [rows, 4 ci] product
+    from colabfold_kernels import hopper_gdp  # pylint: disable=g-import-not-at-top
+    if hopper_gdp.supported(x.shape[0], x.shape[1], ci):
+      return hopper_gdp.gated_dual_proj(y, wp, bp, wg, bg, mask)
   pg = jnp.dot(y, jnp.concatenate([wp, wg], axis=1).astype(x.dtype))
   # (one element-wise pass and one transposed write, then the two sides cut out of it: as two passes that each wrote
   #  its side channel-major XLA made separate convert and transpose kernels, 430 against 400 ms for a 495-token
