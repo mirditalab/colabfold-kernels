@@ -450,6 +450,14 @@ def _glu_tiled(x, ln_scale, ln_offset, wa, wb, wo, keep, *, eps, add_input, acti
   c, hdim = x.shape[-1], wa.shape[1]
   xf = x.reshape(-1, c)
   m = xf.shape[0]
+  if compute_capability() == 90 and activation in (jax.nn.swish, jax.nn.silu) and x.dtype in (jnp.bfloat16, jnp.float16):
+    # Hopper: one Mosaic GPU GEMM with the LayerNorm folded and the GLU in its epilogue (hopper_glu): 512 tokens on a
+    # GH200, 256 channels 1,246 -> 898 us, 384: 2,139 -> 1,526, 512: 3,327 -> 2,324
+    from colabfold_kernels import hopper_glu  # pylint: disable=g-import-not-at-top
+    if hopper_glu.supported(m, c, hdim):
+      k = jnp.ones((m,), x.dtype) if keep is None else jnp.maximum(keep.reshape(m), 0)
+      h = hopper_glu.glu_up(xf, _row_stats(xf, 1, eps), k, ln_scale, ln_offset, wa, wb)
+      return (xf + jnp.dot(h, wo.astype(x.dtype)) if add_input else jnp.dot(h, wo.astype(x.dtype))).reshape(x.shape)
   zero = jnp.zeros((hdim,), jnp.float32)
   (wa_s, fa), (wb_s, fb) = _fold(wa, ln_scale, ln_offset, zero, x.dtype), _fold(wb, ln_scale, ln_offset, zero, x.dtype)
   h = pl.pallas_call(
