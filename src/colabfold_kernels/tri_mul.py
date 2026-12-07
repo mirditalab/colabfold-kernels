@@ -428,11 +428,16 @@ def gated_dual_proj(x, wp, bp, wg, bg, mask, *, block_m=None, split=False,
 # Compute capabilities where a 256-channel pair's triangle kernels are a LayerNorm kernel, cuBLAS GEMMs and XLA's
 # element-wise fusion instead. H100, 256 channels (ESMFold2, Chai-1, Protenix-2): ln_gated_dual_proj 711 -> 339 us at
 # 495 tokens and 2,737 -> 1,280 at 991; trimul_epilogue_ln 618 -> 384 and 2,359 -> 1,422 (the tiled epilogue: 674, 2,526)
-WIDE_GEMM_CC = (80, 90)
+WIDE_GEMM_CC = (90,)
+# ...and only from this many rows (448 tokens): below, what the form adds around its GEMMs (a layer's weights side by
+# side, the two halves cut apart) outweighs them - an ESMFold2 fold of 261 tokens was 200 ms on the kernels and 220 on
+# this. On the A100 the form won alone (1,360 -> 875 and 1,698 -> 835 us at 495 tokens) and lost in ESMFold2 folds at
+# every length (261 tokens 450 -> 530 ms, 991 tokens 3.42 -> 3.56 s), so it is off there
+WIDE_GEMM_ROWS = 200_000
 
 
-def _gemm_form(channels):
-  return channels == 256 and compute_capability() in WIDE_GEMM_CC
+def _gemm_form(channels, rows):
+  return channels == 256 and rows >= WIDE_GEMM_ROWS and compute_capability() in WIDE_GEMM_CC
 
 
 def _ln_gdp_gemm(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps):
@@ -477,7 +482,7 @@ def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5
   activation = tanh_sigmoid if tanh_gate else jax.nn.sigmoid
   K = x.shape[-1]
   ci = wp.shape[1] // 2
-  if _gemm_form(K) and not fp8 and (x.ndim == 2 or not transpose and pad == 1):
+  if _gemm_form(K, x.size // K) and not fp8 and (x.ndim == 2 or not transpose and pad == 1):
     left, right = _ln_gdp_gemm(x.reshape(-1, K), ln_scale, ln_offset, wp, bp, wg, bg, mask.reshape(-1), eps=eps)
     return left.reshape(ci, *x.shape[:-1]), right.reshape(ci, *x.shape[:-1])
   # past 128 channels the weights stream by output column
@@ -775,7 +780,7 @@ def trimul_epilogue_ln(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo
   tanh_gate: the gate's sigmoid as transition.tanh_sigmoid (the whole-tile kernel).
   """
   c, ca, o = x_cm.shape[0], x.shape[1], wo.shape[1]
-  if _gemm_form(ca) and c == ca == o:
+  if _gemm_form(ca, x.shape[0]) and c == ca == o:
     return _epilogue_gemm(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, keep, eps=eps,
                           add_input=add_input)
   if not (epilogue_supported(c, ca, o) or stream_supported(c, ca, o) or _epilogue_tiled_supported(c, ca, o)):
