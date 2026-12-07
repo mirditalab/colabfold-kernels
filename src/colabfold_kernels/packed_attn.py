@@ -692,3 +692,159 @@ def ref_output_projection(o, w, b, residual=None, keep=None, start=None, *, slab
   if slab is not None:
     return residual.astype(jnp.float32).at[slab_index(start, slab)].add(out)
   return out if residual is None else out + residual.astype(jnp.float32)
+
+
+# ---- AlphaFold 2 MSAColumnGlobalAttention (the extra MSA stack)
+def global_attention_supported(c, h, d, o):
+  hd = h * d
+  return (c & (c - 1) == 0 and 16 <= c <= 128 and hd & (hd - 1) == 0 and 16 <= hd <= 128
+          and o & (o - 1) == 0 and 16 <= o <= 128 and d >= 8 and d & (d - 1) == 0)
+
+
+def _ga_single_kernel(x_ref, s_ref, o_ref, vw_ref, gw_ref, gb_ref, ow_ref, ob_ref, *rest, b, block_b, h, d, eps,
+                      add_input):
+  r_ref, out_ref = rest if len(rest) == 2 else (None, rest[0])
+  cols = (pl.program_id(0) * block_b + jnp.arange(block_b)) < b
+  x = plgpu.load(x_ref, mask=cols[:, None], other=0.0).astype(jnp.float32)
+  y = ln_rows(x, s_ref, o_ref, eps).astype(x_ref.dtype)
+  v = _dot(y, vw_ref[...]).astype(x_ref.dtype).astype(jnp.float32)
+  g = jax.nn.sigmoid(_dot(y, gw_ref[...]) + gb_ref[...][None, :].astype(jnp.float32))
+  gated = (g.reshape(block_b, h, d) * v[:, None, :]).reshape(block_b, h * d).astype(x_ref.dtype)
+  out = _dot(gated, ow_ref[...]) + ob_ref[...][None, :].astype(jnp.float32)
+  if add_input:
+    out = out + x
+  elif r_ref is not None:
+    out = out + plgpu.load(r_ref, mask=cols[:, None], other=0.0).astype(jnp.float32)
+  plgpu.store(out_ref, out.astype(out_ref.dtype), mask=cols[:, None])
+
+
+def _ga_in_kernel(x_ref, m_ref, s_ref, o_ref, kw_ref, vw_ref, k_out, v_out, b_out, qp_out, mp_out, *, s, block_s, eps,
+                  big_neg):
+  rows = (pl.program_id(1) * block_s + jnp.arange(block_s)) < s
+  x = plgpu.load(x_ref, mask=rows[:, None], other=0.0).astype(jnp.float32)
+  y = ln_rows(x, s_ref, o_ref, eps).astype(x_ref.dtype)
+  m = plgpu.load(m_ref, mask=rows, other=0.0).astype(jnp.float32)
+  plgpu.store(k_out, _dot(y, kw_ref[...]).astype(x_ref.dtype), mask=rows[:, None])
+  plgpu.store(v_out, _dot(y, vw_ref[...]).astype(x_ref.dtype), mask=rows[:, None])
+  plgpu.store(b_out, (big_neg * (1.0 - m)).astype(b_out.dtype), mask=rows)
+  qp_out[...] = jnp.sum(y.astype(jnp.float32) * m[:, None], axis=0, keepdims=True)
+  mp_out[...] = jnp.sum(m, axis=0, keepdims=True)[:, None]
+
+
+def _ga_out_kernel(x_ref, s_ref, o_ref, wavg_ref, gw_ref, gb_ref, ow_ref, ob_ref, *rest, s, b, step, block_b, eps,
+                   add_input):
+  r_ref, out_ref = rest if len(rest) == 2 else (None, rest[0])
+  cols = (pl.program_id(0) * block_b + jnp.arange(block_b)) < b
+  s0 = pl.program_id(1) * step
+  sc = s_ref[...].astype(jnp.float32)[None, :]
+  of = o_ref[...].astype(jnp.float32)[None, :]
+  wavg = plgpu.load(wavg_ref, mask=cols[:, None], other=0.0).astype(jnp.float32)
+  gw_v = gw_ref[...]
+  gb_v = gb_ref[...].astype(jnp.float32)[None, :]
+  ow_v = ow_ref[...]
+  ob_v = ob_ref[...].astype(jnp.float32)[None, :]
+
+  def body(t, _):
+    valid = ((s0 + t) < s) & cols
+    x = plgpu.load(x_ref.at[t, :, :], mask=valid[:, None], other=0.0).astype(jnp.float32)
+    mean = jnp.mean(x, axis=-1, keepdims=True)
+    d = x - mean
+    y = (d * jax.lax.rsqrt(jnp.mean(d * d, axis=-1, keepdims=True) + eps) * sc + of).astype(x_ref.dtype)
+    g = jax.nn.sigmoid(_dot(y, gw_v) + gb_v)
+    gated = (g * wavg).astype(x_ref.dtype)
+    out = _dot(gated, ow_v) + ob_v
+    if add_input:
+      out = out + x
+    elif r_ref is not None:
+      out = out + plgpu.load(r_ref.at[t, :, :], mask=valid[:, None], other=0.0).astype(jnp.float32)
+    plgpu.store(out_ref.at[t, :, :], out.astype(out_ref.dtype), mask=valid[:, None])
+    return None
+
+  jax.lax.fori_loop(0, step, body, None)
+
+
+@functools.partial(jax.jit, static_argnames=("eps", "add_input"))
+def global_attention(x, mask, ln_scale, ln_offset, qw, kw, vw, gw, gb, ow, ob, residual=None, *, eps=1e-5,
+                     add_input=False):
+  """MSAColumnGlobalAttention in place on x [S, B, C] without transposing [S, B, C] <-> [B, S, C] or materializing
+  the [S, B, H*D] gate tensor."""
+  S, B, C = x.shape
+  H, D = gb.shape
+  O = ow.shape[-1]
+  block_b = 64
+  extra = [] if residual is None or add_input else [residual]
+  if S == 1:
+    vec = lambda n: pl.BlockSpec((n,), lambda jb: (0,))
+    row_spec = pl.BlockSpec((None, block_b, O), lambda jb: (0, jb, 0))
+    return pl.pallas_call(
+        functools.partial(_ga_single_kernel, b=B, block_b=block_b, h=H, d=D, eps=eps, add_input=add_input),
+        grid=(pl.cdiv(B, block_b),),
+        in_specs=[pl.BlockSpec((None, block_b, C), lambda jb: (0, jb, 0)), vec(C), vec(C),
+                  pl.BlockSpec((C, D), lambda jb: (0, 0)), pl.BlockSpec((C, H * D), lambda jb: (0, 0)), vec(H * D),
+                  pl.BlockSpec((H * D, O), lambda jb: (0, 0)), vec(O)] + [row_spec] * len(extra),
+        out_specs=row_spec,
+        out_shape=jax.ShapeDtypeStruct((1, B, O), x.dtype),
+        compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1),
+        name="global_attention_single",
+    )(x, ln_scale, ln_offset, vw, gw.reshape(C, H * D), gb.reshape(H * D), ow.reshape(H * D, O), ob, *extra)
+  block_s = 128
+  ns = pl.cdiv(S, block_s)
+  big_neg = -1e4 if x.dtype == jnp.float16 else -1e9
+  clip = 1e4 if x.dtype == jnp.float16 else 1e8
+  ko, vo, bo, qp, mp = pl.pallas_call(
+      functools.partial(_ga_in_kernel, s=S, block_s=block_s, eps=eps, big_neg=big_neg),
+      grid=(B, ns),
+      in_specs=[pl.BlockSpec((block_s, None, C), lambda b, i: (i, b, 0)),
+                pl.BlockSpec((block_s, None), lambda b, i: (i, b)),
+                pl.BlockSpec((C,), lambda b, i: (0,)), pl.BlockSpec((C,), lambda b, i: (0,)),
+                pl.BlockSpec((C, D), lambda b, i: (0, 0)), pl.BlockSpec((C, D), lambda b, i: (0, 0))],
+      out_specs=[pl.BlockSpec((None, block_s, D), lambda b, i: (b, i, 0)),
+                 pl.BlockSpec((None, block_s, D), lambda b, i: (b, i, 0)),
+                 pl.BlockSpec((None, block_s), lambda b, i: (b, i)),
+                 pl.BlockSpec((None, 1, C), lambda b, i: (b, i, 0)),
+                 pl.BlockSpec((None, 1, 1), lambda b, i: (b, i, 0))],
+      out_shape=[jax.ShapeDtypeStruct((B, S, D), x.dtype), jax.ShapeDtypeStruct((B, S, D), x.dtype),
+                 jax.ShapeDtypeStruct((B, S), x.dtype), jax.ShapeDtypeStruct((B, ns, C), jnp.float32),
+                 jax.ShapeDtypeStruct((B, ns, 1), jnp.float32)],
+      compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=2),
+      name="global_attention_in",
+  )(x, mask, ln_scale, ln_offset, kw, vw)
+  q_avg = (jnp.sum(qp, axis=1) / (jnp.sum(mp, axis=1) + 1e-10)).astype(x.dtype)
+  q = jnp.einsum('ba,ahc->bhc', q_avg, qw) * (D ** -0.5)
+  logits = jnp.clip(jnp.einsum('bhc,bkc->bhk', q, ko) + bo[:, None, :], -clip, clip)
+  w_avg = jnp.einsum('bhk,bkc->bhc', jax.nn.softmax(logits), vo).reshape(B, H * D)
+  step = min(16, S)
+  vec2 = lambda n: pl.BlockSpec((n,), lambda jb, is_: (0,))
+  tile_spec = pl.BlockSpec((step, block_b, O), lambda jb, is_: (is_, jb, 0))
+  return pl.pallas_call(
+      functools.partial(_ga_out_kernel, s=S, b=B, step=step, block_b=block_b, eps=eps, add_input=add_input),
+      grid=(pl.cdiv(B, block_b), pl.cdiv(S, step)),
+      in_specs=[pl.BlockSpec((step, block_b, C), lambda jb, is_: (is_, jb, 0)), vec2(C), vec2(C),
+                pl.BlockSpec((block_b, H * D), lambda jb, is_: (jb, 0)),
+                pl.BlockSpec((C, H * D), lambda jb, is_: (0, 0)), vec2(H * D),
+                pl.BlockSpec((H * D, O), lambda jb, is_: (0, 0)), vec2(O)] + [tile_spec] * len(extra),
+      out_specs=tile_spec,
+      out_shape=jax.ShapeDtypeStruct((S, B, O), x.dtype),
+      compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1),
+      name="global_attention_out",
+  )(x, ln_scale, ln_offset, w_avg, gw.reshape(C, H * D), gb.reshape(H * D), ow.reshape(H * D, O), ob, *extra)
+
+
+def ref_global_attention(x, mask, ln_scale, ln_offset, qw, kw, vw, gw, gb, ow, ob, residual=None, *, eps=1e-5,
+                         add_input=False):
+  D = kw.shape[-1]
+  y = ref_ln(x.astype(jnp.float32), ln_scale, ln_offset, eps)
+  m = mask.astype(jnp.float32)
+  q_avg = jnp.sum(y * m[..., None], axis=0) / (jnp.sum(m, axis=0)[:, None] + 1e-10)
+  q = jnp.einsum('ba,ahd->bhd', q_avg, qw.astype(jnp.float32)) * (D ** -0.5)
+  k = jnp.einsum('sba,ad->bsd', y, kw.astype(jnp.float32))
+  v = jnp.einsum('sba,ad->bsd', y, vw.astype(jnp.float32))
+  big_neg = -1e4 if x.dtype == jnp.float16 else -1e9
+  clip = 1e4 if x.dtype == jnp.float16 else 1e8
+  logits = jnp.clip(jnp.einsum('bhd,bsd->bhs', q, k) + big_neg * (1.0 - m.T[:, None, :]), -clip, clip)
+  w_avg = jnp.einsum('bhs,bsd->bhd', jax.nn.softmax(logits, axis=-1), v)
+  g = jax.nn.sigmoid(jnp.einsum('sba,ahd->sbhd', y, gw.astype(jnp.float32)) + gb.astype(jnp.float32))
+  out = jnp.einsum('sbhd,hdc->sbc', w_avg[None] * g, ow.astype(jnp.float32)) + ob.astype(jnp.float32)
+  if add_input:
+    return out + x.astype(jnp.float32)
+  return out if residual is None else out + residual.astype(jnp.float32)

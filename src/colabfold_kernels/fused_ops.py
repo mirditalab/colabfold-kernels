@@ -444,6 +444,18 @@ def output_projection_ln(global_config, dtype, num_input, num_output):
   return differentiable_via(pa.output_projection_ln, pa.ref_output_projection_ln, nondiff=('eps', 'ln_dtype'))
 
 
+def global_attention(global_config, dtype, num_channel, num_head, key_dim, value_dim, num_output=None):
+  """-> f(x, mask, ln_scale, ln_offset, qw, kw, vw, gw, gb, ow, ob, *residual, eps, add_input) or None: AlphaFold 2's
+  MSAColumnGlobalAttention on x [S, B, C] in place - no [S, B, C] <-> [B, S, C] transposes, no [S, B, H*D] gate tensor."""
+  if not _pallas_half(global_config, dtype) or key_dim != value_dim:
+    return None
+  from colabfold_kernels.grads import differentiable_via
+  from colabfold_kernels import packed_attn as pa
+  if not pa.global_attention_supported(num_channel, num_head, key_dim, num_output or num_channel):
+    return None
+  return differentiable_via(pa.global_attention, pa.ref_global_attention, nondiff=('eps', 'add_input'))
+
+
 def opm_update(global_config, dtype, num_inner, num_output):
   """-> f(lhs, t, bias, norm, residual=None, *, eps) or None: the shallow outer product mean's whole pair update."""
   cc = _legacy_half(global_config, dtype)
