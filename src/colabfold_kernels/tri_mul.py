@@ -206,11 +206,11 @@ def _row_stats_kernel(x_ref, *refs, m, block_m, axis, eps):
     # channel-major: keep applied to the statistics, not in the load's mask - a mask that varies along the
     # contiguous axis made the load 2.3x slower (512 tokens at 256 channels on an A100: 289 against 126 us)
     x = plgpu.load(x_ref.at[:, span], mask=rows[None, :], other=0.0).astype(jnp.float32)
-    kf = live.astype(jnp.float32)
-    mean = jnp.mean(x, 0) * kf
+    # selected, not multiplied by keep: rows it leaves out are unwritten padding and may hold NaN
+    mean = jnp.where(live, jnp.mean(x, 0), 0.0)
     d = x - mean[None, :]
     plgpu.store(st_ref.at[0, span], mean, mask=rows)
-    plgpu.store(st_ref.at[1, span], jax.lax.rsqrt(jnp.mean(d * d, 0) * kf + eps), mask=rows)
+    plgpu.store(st_ref.at[1, span], jax.lax.rsqrt(jnp.where(live, jnp.mean(d * d, 0), 0.0) + eps), mask=rows)
     return
   x = (plgpu.load(x_ref.at[span, :], mask=live[:, None], other=0.0) if axis == 1
        else plgpu.load(x_ref.at[:, span], mask=live[None, :], other=0.0)).astype(jnp.float32)
@@ -240,8 +240,8 @@ def _row_stats_chunked_kernel(x_ref, *refs, m, k, block_m, block_k, eps):
 
   var = jax.lax.fori_loop(0, k // block_k, square, zero) / k
   if keep_ref is not None:  # a row keep leaves out: zeros' statistics
-    kf = (plgpu.load(keep_ref.at[span], mask=rows, other=0) > 0).astype(jnp.float32)
-    mean, var = mean * kf, var * kf
+    kept = plgpu.load(keep_ref.at[span], mask=rows, other=0) > 0
+    mean, var = jnp.where(kept, mean, 0.0), jnp.where(kept, var, 0.0)
   plgpu.store(st_ref.at[0, span], mean, mask=rows)
   plgpu.store(st_ref.at[1, span], jax.lax.rsqrt(var + eps), mask=rows)
 
