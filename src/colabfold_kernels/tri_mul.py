@@ -303,7 +303,10 @@ def _ln_gdp_tiled(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps):
   ci = wp.shape[1] // 2
   block_m, block_n = _TILED
   # swept at N = 384: rows outer at 320 channels, columns outer at 448; on sm_120 also past its L2 (102 / 132 MB)
-  cols_outer = K > 320 or compute_capability() == 120 and x.nbytes > (l2_cache_size() or x.nbytes)
+  # ...and on the A100 from 256 channels (512 tokens: 1,366 -> 1,178 us; 64 x 128 tiles, 8 warps, other stages and
+  # K steps all level or slower)
+  cols_outer = (K > 320 or compute_capability() == 120 and x.nbytes > (l2_cache_size() or x.nbytes)
+                or compute_capability() == 80 and K >= 256)
   (wp_s, fp), (wg_s, fg) = _fold(wp, ln_scale, ln_offset, bp, x.dtype), _fold(wg, ln_scale, ln_offset, bg, x.dtype)
   return pl.pallas_call(
       functools.partial(_ln_gdp_tiled_kernel, activation=jax.nn.sigmoid, m=M, k=K, ci=ci, block_m=block_m,
@@ -747,8 +750,9 @@ def _epilogue_tiled_kernel(x_ref, a_ref, sx_ref, sa_ref, wo_ref, wg_ref, fo_ref,
 def _epilogue_tiled_supported(c, ca, o):
   # at 256 channels and N = 768 the streamed epilogue is faster (1.5 against 1.75 ms); untuned on ROCm
   # but not on sm_120 with its one-kernel statistics (550 tokens 0.87 against 1.10 ms, 825: 1.75 against 2.36)
+  # ...nor on the A100 (512 tokens at 256 channels: 1,423 us tiled against the streamed 1,786)
   return (all(w % 64 == 0 for w in (c, ca, o)) and not is_rocm()
-          and (compute_capability() == 120 or not all(w & (w - 1) == 0 and w <= 256 for w in (c, ca, o))))
+          and (compute_capability() in (80, 120) or not all(w & (w - 1) == 0 and w <= 256 for w in (c, ca, o))))
 
 
 def _epilogue_tiled(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, keep, *, eps, add_input):
