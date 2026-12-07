@@ -219,12 +219,14 @@ def _row_stats(x, axis, eps, keep=None):
   # (the A100: not the channel-major read with keep - at 512 tokens XLA's 219 us against 283 at 256 channels, 407
   #  against 399 at 512 and 1,524 on this block size)
   if k & (k - 1) == 0 and 16 <= k <= 512 and (cc == 120 and x.size > 2 ** 25
-                                              or cc == 80 and x.size > 2 ** 24 and (axis == 1 or keep is None)):
+                                              or cc in (80, 90) and x.size > 2 ** 24 and (axis == 1 or keep is None)):
     # sm_120: one kernel, 1.4-3.6x XLA from 550 tokens (77M elements), 15-25% slower at 256 (17M); keep read in it
     # the A100: 1.7-1.8x XLA's two passes at 256 and 512 channels (384 and 512 tokens: rows 132 -> 75, 215 -> 119,
     # 394 -> 214 us; channel-major 138 -> 81, 221 -> 123, 410 -> 253, in float32 393 -> 216), wider row blocks for
     # the channel-major read
-    m, block_m = x.shape[1 - axis], (16384 if cc == 80 and axis == 0 else 8192) // k
+    # (the H100 the same way: 512 tokens, rows 89 -> 50 and 160 -> 87 us at 256 and 512 channels, channel-major
+    #  95 -> 54 and 167 -> 136)
+    m, block_m = x.shape[1 - axis], (16384 if cc in (80, 90) and axis == 0 else 8192) // k
     return pl.pallas_call(
         functools.partial(_row_stats_kernel, m=m, block_m=block_m, axis=axis, eps=eps),
         grid=(pl.cdiv(m, block_m),), out_shape=jax.ShapeDtypeStruct((2, m), jnp.float32),
@@ -299,6 +301,14 @@ def _unfold(acc, st_ref, f_ref, span, rows, cols):
 _TILED = (128, 64)
 
 
+def _tiled_tiles(columns):
+  """(row, column) tiles of the tiled kernels: _TILED, or on the A100 and the H100 64 rows of 128 columns where the
+  columns divide by it. us a call at 512 tokens, as _TILED -> this: H100 projection 384 channels 1,054 -> 927, 512:
+  1,713 -> 1,421; epilogue 1,840 -> 1,496 and 2,866 -> 2,325. A100 projection 2,230 -> 2,176 and 3,646 -> 3,581,
+  epilogue 3,682 -> 3,608 and 5,795 -> 5,645 (256 channels: 1,180 -> 1,155 and 1,955 -> 1,924)."""
+  return (64, 128) if compute_capability() in (80, 90) and columns % 128 == 0 else _TILED
+
+
 def tiled_supported(k, ci):
   """The tiled kernels' widths, to 512; not on ROCm, where they are untuned."""
   return k % 32 == 0 and ci % _TILED[1] == 0 and max(k, ci) <= 512 and not is_rocm()
@@ -308,7 +318,7 @@ def _ln_gdp_tiled(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps):
   """ln_gated_dual_proj's flat form [M, K] -> left, right [ci, M] with _ln_gdp_tiled_kernel."""
   M, K = x.shape
   ci = wp.shape[1] // 2
-  block_m, block_n = _TILED
+  block_m, block_n = _tiled_tiles(ci)
   # swept at N = 384: rows outer at 320 channels, columns outer at 448; on sm_120 also past its L2 (102 / 132 MB)
   # ...and on the A100 from 256 channels (512 tokens: 1,366 -> 1,178 us; 64 x 128 tiles, 8 warps, other stages and
   # K steps all level or slower)
@@ -771,11 +781,12 @@ def _epilogue_tiled(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, w
   keep = jnp.ones((m,), x.dtype) if keep is None else keep.reshape(m)
   # the product's statistics over what the kernel reads: rows keep leaves out as zeros
   sx = _row_stats(x_cm, 0, eps, keep)
+  tile_m, tile_n = _tiled_tiles(o)
   return layered.pallas_call(
-      functools.partial(_epilogue_tiled_kernel, m=m, c=c, ca=ca, block_m=_TILED[0], block_n=_TILED[1], block_k=64,
+      functools.partial(_epilogue_tiled_kernel, m=m, c=c, ca=ca, block_m=tile_m, block_n=tile_n, block_k=64,
                         add_input=add_input),
       weights=(4, 5, 6, 7),
-      grid=_tile_grid(pl.cdiv(m, _TILED[0]), o // _TILED[1], True),
+      grid=_tile_grid(pl.cdiv(m, tile_m), o // tile_n, True),
       out_shape=jax.ShapeDtypeStruct((m, o), x.dtype),
       compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=3), name="trimul_epilogue",
   )(x_cm, x, sx, _row_stats(x, 1, eps), wo_s, wg_s, fo, fg, keep)
