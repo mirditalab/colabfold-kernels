@@ -430,6 +430,17 @@ def _glu_up_kernel(x_ref, st_ref, wa_ref, wb_ref, fa_ref, fb_ref, *refs, activat
 _GLU_TILES = (64, 128, 32, 4, 3)
 
 
+def _glu_tiles(c):
+  """_GLU_TILES, or what a sweep at 512 tokens (hidden 4 c) found better: the H100 from 384 channels (384: 2,701 ->
+  2,534 us the transition, 512: 4,302 -> 3,809), the A100 at 512 (9,744 -> 9,287); level at the other widths."""
+  cc = compute_capability()
+  if cc == 90 and c >= 384:
+    return (128, 128, 64, 8, 3)
+  if cc == 80 and c == 512:
+    return (64, 128, 64, 4, 3)
+  return _GLU_TILES
+
+
 def _glu_tiled(x, ln_scale, ln_offset, wa, wb, wo, keep, *, eps, add_input, activation, tiles):
   """Wide channels: the LN and GLU in a tiled kernel, the hidden [M, H] through HBM to cuBLAS's second projection. The
   fused kernel's [block_m, C] accumulator leaves it one pipeline stage and 32 rows at 512 channels, 3x slower than XLA;
@@ -465,7 +476,7 @@ def fused_glu_transition(x, ln_scale, ln_offset, wa, wb, wo, keep=None, *, eps=1
   assert glu_supported(c, hdim), (c, hdim)
   if _glu_tiled_runs(c, hdim):
     return _glu_tiled(x, ln_scale, ln_offset, wa, wb, wo, keep, eps=eps, add_input=add_input, activation=activation,
-                      tiles=tiles or _GLU_TILES)
+                      tiles=tiles or _glu_tiles(c))
   # swept on sm_120 at 832 tokens: 128 channels 1.00 ms vs 2.06 unfused, 64 channels 0.20 vs 0.71;
   # ROCm takes the AF2 transition's tiles, three 128-channel stages would not fit gfx1151's 64 KB
   wide = c >= 128 and not is_rocm()
