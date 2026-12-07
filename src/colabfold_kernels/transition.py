@@ -489,6 +489,11 @@ def fused_glu_transition(x, ln_scale, ln_offset, wa, wb, wo, keep=None, *, eps=1
     # the H100 at 128 channels, swept at 512 tokens: 64-row blocks of 64-column chunks on 4 warps, two stages
     # (hidden 256: 263 -> 216 us, hidden 512: 417 -> 333)
     block_m, chunk, num_warps, num_stages = 64, 64, 4, 2
+  elif (c == 128 and not is_rocm() and compute_capability() == 80 and block_m is None and num_warps is None
+        and num_stages is None and chunk == 32):
+    # the A100 the same way: 4 warps (hidden 512: 775 -> 704 us on 128-row blocks and two stages; hidden 256:
+    # 470 -> 445 on 64-row blocks and three)
+    block_m, num_warps, num_stages = (128, 4, 2) if hdim >= 512 else (64, 4, 3)
   block_m = block_m or (128 if wide else 64)
   num_warps = num_warps or (8 if wide else 4)
   num_stages = num_stages or (3 if wide else 1)
