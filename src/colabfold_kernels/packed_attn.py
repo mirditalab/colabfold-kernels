@@ -57,9 +57,31 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   chunks = _chunks(D)
   dk = chunks[-1][0] + chunks[-1][1]
   biased = bias is not None
+  # a wide pair's triangle attention (256 channels and up: Chai-1's 4 heads of 64, IntelliFold-2's 8 of 64, Protenix-2's
+  # 8 of 32, OpenDDE's 12 of 32; f16, biased, gated), swept at 512 tokens on the A100 and the H100. us a call, as it
+  # was -> with these: A100 4x64 rows 1,113 -> 996, columns 1,111 -> 1,037; 8x64 2,149 -> 1,939, 2,170 -> 2,056; 8x32
+  # rows 1,287 -> 1,208; 12x32 rows 1,955 -> 1,816 (their columns level). H100 4x64 623 -> 564, 753 -> 585; 8x64
+  # 1,199 -> 1,074, 1,450 -> 1,111; 8x32 762 -> 701, 775 -> 716; 12x32 1,130 -> 1,038, 1,137 -> 1,059
+  wide_pair = (half and biased and gate_bias is not None and kv is None and not rocm and H * D >= 256 and nb == s
+               and D in (32, 64) and block_q is None and block_k is None and num_warps is None and maxnreg is None
+               and num_stages is None and compute_capability() in (80, 90))
+  if wide_pair and compute_capability() == 90:
+    if D == 64:
+      block_q, block_k, num_warps, num_stages, maxnreg = 128, 32, 4, 3, 128
+    elif column:
+      block_q, block_k, num_warps, num_stages, maxnreg = 128, 64, 4, 2, 128
+    else:
+      block_q, block_k, num_warps, num_stages, maxnreg = 64, 64, 2, 2, 128
+  elif wide_pair and (D == 64 or not column):
+    if D == 64 and column:
+      block_q, block_k, num_warps, num_stages, maxnreg = 128, 32, 4, 2, 128
+    elif D == 64:
+      block_q, block_k, num_warps, num_stages = 128, 64, 4, 3
+    else:
+      block_q, block_k, num_warps, num_stages, maxnreg = 128, 32, 4, 3, 128
   # the A100's triangle attention (4 heads of 32, f16, biased): Triton's own register choice for 64 queries on 2 warps
   # halves the warps an SM holds; capped (regcap) that form wins for rows and short columns, longer columns cap at 96
-  if (half and biased and gate_bias is not None and kv is None and not rocm and H * D == 128 and D == 32
+  elif (half and biased and gate_bias is not None and kv is None and not rocm and H * D == 128 and D == 32
       and block_q is None and block_k is None and num_warps is None and maxnreg is None
       and compute_capability() in HBM_CC):
     if not column or s < 192:
