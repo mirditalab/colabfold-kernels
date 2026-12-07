@@ -528,8 +528,16 @@ def _ln_gdp_gemm(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps):
 
 
 def _epilogue_gemm(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, keep, *, eps, add_input):
-  """trimul_epilogue_ln as two LayerNorm kernels, two GEMMs and one element-wise pass."""
+  """trimul_epilogue_ln as two LayerNorm kernels, two GEMMs and one element-wise pass; on Hopper one kernel."""
   from colabfold_kernels.packed_attn import pallas_layer_norm
+  if compute_capability() == 90 and add_input and x.dtype in (jnp.bfloat16, jnp.float16):
+    # the LayerNorms folded into one Mosaic GPU kernel's two products, the gate and residual in its epilogue (hopper_epi)
+    from colabfold_kernels import hopper_epi  # pylint: disable=g-import-not-at-top
+    m = x.shape[0]
+    if hopper_epi.supported(m, x_cm.shape[0], x.shape[1], wo.shape[1]) and wo.shape[1] == x.shape[1]:
+      k = jnp.ones((m,), x.dtype) if keep is None else keep.reshape(m)
+      return hopper_epi.epilogue(x_cm, x, _row_stats(x_cm, 0, eps, k), _row_stats(x, 1, eps), k, in_scale, in_offset,
+                                 ln_scale, ln_offset, wo, bo, wg, bg)
   if keep is not None:  # the product read as zeros where keep leaves a row out, as the kernels read it
     x_cm = jnp.where(keep.reshape(1, -1) > 0, x_cm, 0)
   y = pallas_layer_norm(x_cm.T, ln_scale, ln_offset, eps=eps, out_dtype=x.dtype)
