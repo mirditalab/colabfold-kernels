@@ -457,6 +457,10 @@ def _glu_tiled(x, ln_scale, ln_offset, wa, wb, wo, keep, *, eps, add_input, acti
     if hopper_glu.supported(m, c, hdim):
       k = jnp.ones((m,), x.dtype) if keep is None else jnp.maximum(keep.reshape(m), 0)
       h = hopper_glu.glu_up(xf, _row_stats(xf, 1, eps), k, ln_scale, ln_offset, wa, wb)
+      if add_input and c % 128 == 0 and m % 256 == 0:
+        # the second product with the residual in its epilogue (JAX's Hopper matmul, its C operand): 256 channels
+        # 415 -> 379 us against cuBLAS and an add, 512: 999 -> 952
+        return hopper_glu.down_residual(h, wo.astype(x.dtype), xf).reshape(x.shape)
       return (xf + jnp.dot(h, wo.astype(x.dtype)) if add_input else jnp.dot(h, wo.astype(x.dtype))).reshape(x.shape)
   zero = jnp.zeros((hdim,), jnp.float32)
   (wa_s, fa), (wb_s, fb) = _fold(wa, ln_scale, ln_offset, zero, x.dtype), _fold(wb, ln_scale, ln_offset, zero, x.dtype)

@@ -139,3 +139,11 @@ def glu_up(x, stats, keep, ln_scale, ln_offset, wa, wb, swish=True):
       grid=(backend.get_default_device().core_count,), grid_names=("cluster_grid",), num_threads=3, thread_name="wg",
       compiler_params=plgpu.CompilerParams(lowering_semantics=plgpu.LoweringSemantics.Warpgroup))
   return f(x, ws, v, s)
+
+
+def down_residual(h, wo, x):
+  """x + h wo through JAX's Hopper matmul, the residual its C operand (added in the epilogue)."""
+  from jax.experimental.pallas.ops.gpu import hopper_matmul_mgpu as hm  # pylint: disable=g-import-not-at-top
+  cfg = hm.TuningConfig(tile_m=128, tile_n=128, tile_k=64, max_concurrent_steps=4, grid_minor_dim=hm.MatmulDimension.N,
+                        grid_tile_width=4, wg_dimension=hm.MatmulDimension.M)
+  return hm.matmul(h, wo, x, cfg)
