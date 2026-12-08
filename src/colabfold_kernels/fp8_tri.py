@@ -165,3 +165,103 @@ def ref_project(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5, trans
 
 def ref_contract(a, b, **_):
   return jnp.einsum('cik,cjk->cij', a.astype(jnp.float32), b.astype(jnp.float32))
+
+
+def _ln_cols(xt_ref, s_ref, o_ref, eps, chunk):
+  """ln_rows for a channel-major block [C, bm]: the rows are its columns, read in chunk-channel pieces, transposed."""
+  k = xt_ref.shape[0]
+  parts = [xt_ref[pl.ds(i * chunk, chunk), :].astype(jnp.float32).T for i in range(k // chunk)]
+  mean = sum(jnp.sum(p, axis=1, keepdims=True) for p in parts) / k
+  var = sum(jnp.sum((p - mean) ** 2, axis=1, keepdims=True) for p in parts) / k
+  rstd = jax.lax.rsqrt(var + eps)
+  return [(p - mean) * rstd * s_ref[pl.ds(i * chunk, chunk)][None, :] + o_ref[pl.ds(i * chunk, chunk)][None, :]
+          for i, p in enumerate(parts)]
+
+
+def _epi_kernel(xcm_ref, x_ref, is_ref, io_ref, ls_ref, lo_ref, wo_ref, bo_ref, wg_ref, bg_ref, so_ref, sg_ref, *rest, eps,
+                block_n, chunk_c, chunk_a, has_keep, add_input, fp8):
+  keep_ref, out_ref = rest if has_keep else (None, rest[0])
+  # both inputs' rows normed once, here (no statistics pass), then every output column block from them
+  q8 = lambda y: _e4m3(y * X_SCALE) if fp8 else y.astype(wo_ref.dtype)
+  aq = [q8(y) for y in _ln_cols(xcm_ref, ls_ref, lo_ref, eps, chunk_c)]
+  xq = [q8(y) for y in ln_rows(x_ref, is_ref, io_ref, eps, chunk_a)]
+  dot1 = lambda a, w: jax.lax.dot_general(a, w, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
+  so, sg = so_ref[...], sg_ref[...]
+  keep = None if keep_ref is None else keep_ref[...][:, None].astype(jnp.float32)
+
+  def body(t, carry):
+    cols = pl.ds(pl.multiple_of(t * block_n, block_n), block_n)
+    o = sum(dot1(q, wo_ref[cols, pl.ds(i * chunk_c, chunk_c)]) for i, q in enumerate(aq)) * so
+    g = sum(dot1(q, wg_ref[cols, pl.ds(i * chunk_a, chunk_a)]) for i, q in enumerate(xq)) * sg
+    v = (o + bo_ref[cols][None, :].astype(jnp.float32)) * jax.nn.sigmoid(g + bg_ref[cols][None, :].astype(jnp.float32))
+    if keep is not None:
+      # a row keep leaves out is the contraction's unwritten padding: zeros, by a select, whatever it holds
+      v = jnp.where(keep > 0, v, 0.0)
+    if add_input:
+      v = v + x_ref[:, cols].astype(jnp.float32)
+    out_ref[:, cols] = v.astype(out_ref.dtype)
+    return carry
+  jax.lax.fori_loop(0, out_ref.shape[1] // block_n, body, 0)
+
+
+def bf16_epilogue_wins(c, ca):
+  """Where the same row-owning epilogue in bfloat16 beats trimul_epilogue_ln (its statistics pass included), measured
+  at 512 tokens: the A100 at 128 channels 0.308 against 0.395 ms and at 256 0.820 against 1.022 (512: 4.46 against
+  2.88, no); a GH200 at 128 0.154 against 0.190 (256: 0.409 against Hopper's Mosaic kernel's 0.382, no)."""
+  from colabfold_kernels.device import compute_capability, is_rocm
+  cc = compute_capability()
+  if is_rocm() or c & (c - 1) or ca & (ca - 1):
+    return False
+  return cc == 80 and max(c, ca) <= 256 or cc == 90 and max(c, ca) <= 128
+
+
+def epilogue_supported(rows, c, ca, o):
+  """The epilogue's widths: c and ca as the projection's channels (_chunk), o whole column blocks, whole row blocks."""
+  return rows % 64 == 0 and _chunk(c) is not None and _chunk(ca) is not None and max(c, ca) <= 512 and o % 64 == 0
+
+
+@functools.partial(jax.jit, static_argnames=("eps", "add_input", "block_m", "block_n", "num_warps", "fp8"))
+def epilogue(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, keep=None, *, eps=1e-5,
+             add_input=False, block_m=None, block_n=None, num_warps=4, fp8=True):
+  """tri_mul.trimul_epilogue_ln on e4m3 MMAs: (x +) (LN(x_cm^T) wo + bo) * sigmoid(LN(x) wg + bg), x_cm [c, M] (the
+  contraction's output), x [M, ca] the module's raw input, wo [c, o], wg [ca, o]; keep [M] zeroes the rows it leaves out."""
+  c, m = x_cm.shape
+  ca, o = x.shape[1], wo.shape[1]
+  # swept on sm_120 at 512 tokens: 64 x 64 to 256 channels (256: 0.339 ms against row statistics + the bf16 kernel's
+  # 0.642), 32 x 128 at 512 (1.38 against 1.85)
+  wide = max(c, ca) > 256
+  if fp8:
+    tiles = (32, 128) if wide else (64, 64)
+  else:
+    # bf16_epilogue_wins' tiles, swept there: A100 128 channels 128 x 64, 256 64 x 128; GH200 128 64 x 32
+    from colabfold_kernels.device import compute_capability
+    tiles = (64, 32) if compute_capability() == 90 else (128, 64) if max(c, ca) <= 128 else (64, 128)
+  block_m, block_n = block_m or tiles[0], min(block_n or tiles[1], o)
+  if fp8:
+    so, sg = _weight_scale(wo), _weight_scale(wg)
+    wo8 = _e4m3(wo.astype(jnp.float32).T * so)       # K-contiguous, [o, c]
+    wg8 = _e4m3(wg.astype(jnp.float32).T * sg)
+    inv = lambda v: jnp.reshape(1.0 / (X_SCALE * v), (1,)).astype(jnp.float32)
+  else:
+    # the same kernel in x's half type, no scales
+    so = sg = jnp.float32(1.0 / X_SCALE)
+    wo8, wg8 = wo.astype(x.dtype).T, wg.astype(x.dtype).T
+    inv = lambda v: jnp.ones((1,), jnp.float32)
+  vec = lambda n: pl.BlockSpec((n,), lambda i: (0,))
+  full = lambda a, b: pl.BlockSpec((a, b), lambda i: (0, 0))
+  keeps = [] if keep is None else [keep.reshape(-1)]
+  zero = lambda n: jnp.zeros((n,), jnp.float32)
+  bo = zero(o) if bo is None else bo
+  bg = zero(o) if bg is None else bg
+  return pl.pallas_call(
+      functools.partial(_epi_kernel, eps=eps, block_n=block_n, chunk_c=_chunk(c), chunk_a=_chunk(ca),
+                        has_keep=keep is not None, add_input=add_input, fp8=fp8),
+      grid=(m // block_m,),
+      in_specs=[pl.BlockSpec((c, block_m), lambda i: (0, i)), pl.BlockSpec((block_m, ca), lambda i: (i, 0)),
+                vec(ca), vec(ca), vec(c), vec(c), full(o, c), vec(o), full(o, ca), vec(o), vec(1), vec(1)]
+               + [pl.BlockSpec((block_m,), lambda i: (i,))] * len(keeps),
+      out_specs=pl.BlockSpec((block_m, o), lambda i: (i, 0)),
+      out_shape=jax.ShapeDtypeStruct((m, o), x.dtype),
+      compiler_params=plgpu.CompilerParams(num_warps=num_warps, num_stages=1), name="fp8_tri_epilogue",
+  )(x_cm, x, in_scale.astype(jnp.float32), in_offset.astype(jnp.float32), ln_scale.astype(jnp.float32),
+    ln_offset.astype(jnp.float32), wo8, bo, wg8, bg, inv(so), inv(sg), *keeps)

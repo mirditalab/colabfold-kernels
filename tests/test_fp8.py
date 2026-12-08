@@ -46,3 +46,43 @@ def test_fp8_glu(c):
   want = transition.ref_glu_transition(xz, ls, lo, wa, wb, wo, keep)
   assert jnp.isfinite(got.astype(jnp.float32)).all()
   assert rel(got, want) < 0.1
+
+
+@fp8
+@pytest.mark.parametrize("c,ca", [(128, 128), (256, 256), (128, 384)])
+@pytest.mark.parametrize("add_input", [False, True])
+def test_fp8_epilogue(c, ca, add_input):
+  from colabfold_kernels import fp8_tri, tri_mul
+  m = 128 * 64
+  keep = (jnp.arange(m) % 37 != 5).astype(jnp.bfloat16)
+  x_cm = jnp.where(keep[None, :] > 0, r(0, (c, m), 3.0) + 1, jnp.nan).astype(jnp.bfloat16)
+  x = r(1, (m, ca), 2.0).astype(jnp.bfloat16)
+  ins, ino, ls, lo = r(2, (ca,)) * .1 + 1, r(3, (ca,)) * .1, r(4, (c,)) * .1 + 1, r(5, (c,)) * .1
+  wo, wg = r(6, (c, ca), c ** -.5).astype(jnp.bfloat16), r(7, (ca, ca), ca ** -.5).astype(jnp.bfloat16)
+  bo, bg = r(8, (ca,), .1), jnp.ones((ca,))
+  got = fp8_tri.epilogue(x_cm, x, ins, ino, ls, lo, wo, bo, wg, bg, keep, add_input=add_input)
+  xz = jnp.where(keep[None, :] > 0, x_cm, 0)
+  want = tri_mul.ref_trimul_epilogue_ln(xz, x, ins, ino, ls, lo, wo, bo, wg, bg, keep, add_input=add_input)
+  assert jnp.isfinite(got.astype(jnp.float32)).all()
+  # (rows keep leaves out are the bucket's padding, masked downstream: only the rows that matter are compared)
+  upd = lambda y: jnp.where(keep[:, None] > 0, y.astype(jnp.float32) - (x.astype(jnp.float32) if add_input else 0), 0)
+  assert rel(upd(got), upd(want)) < 0.1
+
+
+@pytest.mark.skipif((compute_capability() or 0) < 80, reason="Triton (sm_80 on)")
+@pytest.mark.parametrize("c", [128, 256])
+def test_bf16_epilogue(c):
+  from colabfold_kernels import fp8_tri, tri_mul
+  m = 128 * 64
+  keep = (jnp.arange(m) % 37 != 5).astype(jnp.bfloat16)
+  x_cm = jnp.where(keep[None, :] > 0, r(0, (c, m), 3.0) + 1, jnp.nan).astype(jnp.bfloat16)
+  x = r(1, (m, c), 2.0).astype(jnp.bfloat16)
+  ins, ino, ls, lo = r(2, (c,)) * .1 + 1, r(3, (c,)) * .1, r(4, (c,)) * .1 + 1, r(5, (c,)) * .1
+  wo, wg = r(6, (c, c), c ** -.5).astype(jnp.bfloat16), r(7, (c, c), c ** -.5).astype(jnp.bfloat16)
+  bo, bg = r(8, (c,), .1), jnp.ones((c,))
+  got = fp8_tri.epilogue(x_cm, x, ins, ino, ls, lo, wo, bo, wg, bg, keep, add_input=True, fp8=False)
+  want = tri_mul.ref_trimul_epilogue_ln(jnp.where(keep[None, :] > 0, x_cm, 0), x, ins, ino, ls, lo, wo, bo, wg, bg, keep,
+                                        add_input=True)
+  upd = lambda y: jnp.where(keep[:, None] > 0, y.astype(jnp.float32) - x.astype(jnp.float32), 0)
+  assert jnp.isfinite(got.astype(jnp.float32)).all()
+  assert rel(upd(got), upd(want)) < 2e-2
