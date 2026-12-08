@@ -14,7 +14,8 @@ import jax, jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
-from colabfold_kernels.device import HBM_CC, compute_capability, is_rocm, multiprocessor_count, shared_memory_limit
+from colabfold_kernels.device import (HBM_CC, compute_capability, is_rocm, l2_cache_size, multiprocessor_count,
+                                      shared_memory_limit)
 from colabfold_kernels import layered, regcap
 from colabfold_kernels.transition import fast, ln_rows, ref_ln, sigmoid, tanh_sigmoid, unless_padding
 from colabfold_kernels.tri_flash import e4m3
@@ -194,9 +195,92 @@ def _fold(w, scale, offset, b, dtype):
                         offset.astype(jnp.float32) @ w.astype(jnp.float32) + b.astype(jnp.float32)])
 
 
-def _row_stats(x, axis, eps):
-  """[mean, 1 / sigma] of x's rows over `axis` in float32, [2, M]: a folded LN's statistics, one read of x in XLA, so
-  the tiled kernels' K loops are only MMAs (gathered there, every column tile repeated them and ran 1.5x slower)."""
+def _row_stats_kernel(x_ref, *refs, m, block_m, axis, eps):
+  keep_ref, st_ref = refs if len(refs) == 2 else (None,) + refs
+  span = pl.ds(pl.multiple_of(pl.program_id(0) * block_m, block_m), block_m)
+  rows = pl.program_id(0) * block_m + jnp.arange(block_m) < m
+  live = rows  # rows keep leaves out read as zeros, but are still written
+  if keep_ref is not None:
+    live = rows & (plgpu.load(keep_ref.at[span], mask=rows, other=0) > 0)
+  if axis == 0 and keep_ref is not None:
+    # channel-major: keep applied to the statistics, not in the load's mask - a mask that varies along the
+    # contiguous axis made the load 2.3x slower (512 tokens at 256 channels on an A100: 289 against 126 us)
+    x = plgpu.load(x_ref.at[:, span], mask=rows[None, :], other=0.0).astype(jnp.float32)
+    # selected, not multiplied by keep: rows it leaves out are unwritten padding and may hold NaN
+    mean = jnp.where(live, jnp.mean(x, 0), 0.0)
+    d = x - mean[None, :]
+    plgpu.store(st_ref.at[0, span], mean, mask=rows)
+    plgpu.store(st_ref.at[1, span], jax.lax.rsqrt(jnp.where(live, jnp.mean(d * d, 0), 0.0) + eps), mask=rows)
+    return
+  x = (plgpu.load(x_ref.at[span, :], mask=live[:, None], other=0.0) if axis == 1
+       else plgpu.load(x_ref.at[:, span], mask=live[None, :], other=0.0)).astype(jnp.float32)
+  mean = jnp.mean(x, axis)
+  d = x - jnp.expand_dims(mean, axis)
+  plgpu.store(st_ref.at[0, span], mean, mask=rows)
+  plgpu.store(st_ref.at[1, span], jax.lax.rsqrt(jnp.mean(d * d, axis) + eps), mask=rows)
+
+
+def _row_stats_chunked_kernel(x_ref, *refs, m, k, block_m, block_k, eps):
+  # _row_stats_kernel's row read at a width that is not a power of two: the channels block_k at a time, the mean in
+  # one pass over them and the variance in a second (the block stays in L1 between the two)
+  keep_ref, st_ref = refs if len(refs) == 2 else (None,) + refs
+  span = pl.ds(pl.multiple_of(pl.program_id(0) * block_m, block_m), block_m)
+  rows = pl.program_id(0) * block_m + jnp.arange(block_m) < m
+
+  def chunk(t):
+    ks = pl.ds(pl.multiple_of(t * block_k, block_k), block_k)
+    return plgpu.load(x_ref.at[span, ks], mask=rows[:, None], other=0.0).astype(jnp.float32)
+
+  zero = jnp.zeros((block_m,), jnp.float32)
+  mean = jax.lax.fori_loop(0, k // block_k, lambda t, s: s + jnp.sum(chunk(t), 1), zero) / k
+
+  def square(t, s):
+    d = chunk(t) - mean[:, None]
+    return s + jnp.sum(d * d, 1)
+
+  var = jax.lax.fori_loop(0, k // block_k, square, zero) / k
+  if keep_ref is not None:  # a row keep leaves out: zeros' statistics
+    kept = plgpu.load(keep_ref.at[span], mask=rows, other=0) > 0
+    mean, var = jnp.where(kept, mean, 0.0), jnp.where(kept, var, 0.0)
+  plgpu.store(st_ref.at[0, span], mean, mask=rows)
+  plgpu.store(st_ref.at[1, span], jax.lax.rsqrt(var + eps), mask=rows)
+
+
+def _row_stats(x, axis, eps, keep=None):
+  """[mean, 1 / sigma] of x's rows over `axis` in float32, [2, M]: a folded LN's statistics, one read of x, so
+  the tiled kernels' K loops are only MMAs (gathered there, every column tile repeated them and ran 1.5x slower).
+  keep [M]: rows it leaves out (<= 0) count as zeros."""
+  k = x.shape[axis]
+  cc = compute_capability()
+  # (the channel-major read with keep too, keep applied to the statistics: on an A100 at 512 tokens 126 us against
+  #  XLA's 226 at 256 channels, 72 against 130 at 128)
+  if k & (k - 1) == 0 and 16 <= k <= 512 and (cc == 120 and x.size > 2 ** 25
+                                              or cc in (80, 90) and x.size > 2 ** 24):
+    # sm_120: one kernel, 1.4-3.6x XLA from 550 tokens (77M elements), 15-25% slower at 256 (17M); keep read in it
+    # the A100: 1.7-1.8x XLA's two passes at 256 and 512 channels (384 and 512 tokens: rows 132 -> 75, 215 -> 119,
+    # 394 -> 214 us; channel-major 138 -> 81, 221 -> 123, 410 -> 253, in float32 393 -> 216), wider row blocks for
+    # the channel-major read
+    # (the H100 the same way: 512 tokens, rows 89 -> 50 and 160 -> 87 us at 256 and 512 channels, channel-major
+    #  95 -> 54 and 167 -> 136)
+    m, block_m = x.shape[1 - axis], (max(16384 // k, 64) if cc in (80, 90) and axis == 0 else 8192 // k)
+    return pl.pallas_call(
+        functools.partial(_row_stats_kernel, m=m, block_m=block_m, axis=axis, eps=eps),
+        grid=(pl.cdiv(m, block_m),), out_shape=jax.ShapeDtypeStruct((2, m), jnp.float32),
+        compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1), name="row_stats",
+    )(x, *([] if keep is None else [keep]))
+  if axis == 1 and cc in (80, 90) and k % 64 == 0 and 64 < k <= 512 and x.size > 2 ** 24:
+    # the other widths of a wide pair (OpenDDE's 384, Mol-1's 320 and 448), rows only: 16-row blocks, 64 channels at a
+    # time. 512 tokens, us a call, XLA / this: A100 306 / 190 at 384, 261 / 154 at 320, 355 / 215 at 448; H100 126 / 78,
+    # 107 / 65, 142 / 91. XLA's two passes also each recomputed what x was made from (a residual sum ahead of the
+    # transition: 3.0 ms a block where these 0.3 were expected). Channel-major the kernel was level with XLA.
+    m = x.shape[0]
+    return pl.pallas_call(
+        functools.partial(_row_stats_chunked_kernel, m=m, k=k, block_m=16, block_k=64, eps=eps),
+        grid=(pl.cdiv(m, 16),), out_shape=jax.ShapeDtypeStruct((2, m), jnp.float32),
+        compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1), name="row_stats",
+    )(x, *([] if keep is None else [keep]))
+  if keep is not None:
+    x = jnp.where(jnp.expand_dims(keep, axis) > 0, x, 0)
   xf = x.astype(jnp.float32)
   mean = xf.mean(axis)
   return jnp.stack([mean, jax.lax.rsqrt(jnp.mean(jnp.square(xf - jnp.expand_dims(mean, axis)), axis) + eps)])
@@ -264,6 +348,14 @@ def _unfold(acc, st_ref, f_ref, span, rows, cols):
 _TILED = (128, 64)
 
 
+def _tiled_tiles(columns):
+  """(row, column) tiles of the tiled kernels: _TILED, or on the A100 and the H100 64 rows of 128 columns where the
+  columns divide by it. us a call at 512 tokens, as _TILED -> this: H100 projection 384 channels 1,054 -> 927, 512:
+  1,713 -> 1,421; epilogue 1,840 -> 1,496 and 2,866 -> 2,325. A100 projection 2,230 -> 2,176 and 3,646 -> 3,581,
+  epilogue 3,682 -> 3,608 and 5,795 -> 5,645 (256 channels: 1,180 -> 1,155 and 1,955 -> 1,924)."""
+  return (64, 128) if compute_capability() in (80, 90) and columns % 128 == 0 else _TILED
+
+
 def tiled_supported(k, ci):
   """The tiled kernels' widths, to 512; not on ROCm, where they are untuned."""
   return k % 32 == 0 and ci % _TILED[1] == 0 and max(k, ci) <= 512 and not is_rocm()
@@ -273,8 +365,12 @@ def _ln_gdp_tiled(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps):
   """ln_gated_dual_proj's flat form [M, K] -> left, right [ci, M] with _ln_gdp_tiled_kernel."""
   M, K = x.shape
   ci = wp.shape[1] // 2
-  block_m, block_n = _TILED
-  cols_outer = K > 320  # swept at N = 384: rows outer at 320 channels, columns outer at 448
+  block_m, block_n = _tiled_tiles(ci)
+  # swept at N = 384: rows outer at 320 channels, columns outer at 448; on sm_120 also past its L2 (102 / 132 MB)
+  # ...and on the A100 from 256 channels (512 tokens: 1,366 -> 1,178 us; 64 x 128 tiles, 8 warps, other stages and
+  # K steps all level or slower)
+  cols_outer = (K > 320 or compute_capability() == 120 and x.nbytes > (l2_cache_size() or x.nbytes)
+                or compute_capability() == 80 and K >= 256)
   (wp_s, fp), (wg_s, fg) = _fold(wp, ln_scale, ln_offset, bp, x.dtype), _fold(wg, ln_scale, ln_offset, bg, x.dtype)
   return pl.pallas_call(
       functools.partial(_ln_gdp_tiled_kernel, activation=jax.nn.sigmoid, m=M, k=K, ci=ci, block_m=block_m,
@@ -396,6 +492,61 @@ def gated_dual_proj(x, wp, bp, wg, bg, mask, *, block_m=None, split=False,
   return left[:M], right[:M]
 
 
+# Compute capabilities where a 256-channel pair's triangle kernels are a LayerNorm kernel, cuBLAS GEMMs and XLA's
+# element-wise fusion instead. H100, 256 channels (ESMFold2, Chai-1, Protenix-2): ln_gated_dual_proj 711 -> 339 us at
+# 495 tokens and 2,737 -> 1,280 at 991; trimul_epilogue_ln 618 -> 384 and 2,359 -> 1,422 (the tiled epilogue: 674, 2,526)
+WIDE_GEMM_CC = (90,)
+# ...and only from this many rows (448 tokens): below, what the form adds around its GEMMs (a layer's weights side by
+# side, the two halves cut apart) outweighs them - an ESMFold2 fold of 261 tokens was 200 ms on the kernels and 220 on
+# this. On the A100 the form won alone (1,360 -> 875 and 1,698 -> 835 us at 495 tokens) and lost in ESMFold2 folds at
+# every length (261 tokens 450 -> 530 ms, 991 tokens 3.42 -> 3.56 s), so it is off there
+WIDE_GEMM_ROWS = 200_000
+
+
+def _gemm_form(channels, rows):
+  return channels == 256 and rows >= WIDE_GEMM_ROWS and compute_capability() in WIDE_GEMM_CC
+
+
+def _ln_gdp_gemm(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps):
+  """ln_gated_dual_proj's flat form [M, K] -> left, right [ci, M]: both projections in one GEMM of the normed rows."""
+  from colabfold_kernels.packed_attn import pallas_layer_norm
+  ci = wp.shape[1] // 2
+  y = pallas_layer_norm(x, ln_scale, ln_offset, eps=eps, out_dtype=x.dtype)
+  if compute_capability() == 90 and x.dtype in (jnp.bfloat16, jnp.float16):
+    # Hopper: the gate in the GEMM's epilogue (hopper_gdp), not a pass of its own over the [rows, 4 ci] product
+    from colabfold_kernels import hopper_gdp  # pylint: disable=g-import-not-at-top
+    if hopper_gdp.supported(x.shape[0], x.shape[1], ci):
+      return hopper_gdp.gated_dual_proj(y, wp, bp, wg, bg, mask)
+  pg = jnp.dot(y, jnp.concatenate([wp, wg], axis=1).astype(x.dtype))
+  # (one element-wise pass and one transposed write, then the two sides cut out of it: as two passes that each wrote
+  #  its side channel-major XLA made separate convert and transpose kernels, 430 against 400 ms for a 495-token
+  #  ESMFold2 fold)
+  out = ((pg[:, :2 * ci].astype(jnp.float32) + bp.astype(jnp.float32))
+         * jax.nn.sigmoid(pg[:, 2 * ci:].astype(jnp.float32) + bg.astype(jnp.float32))
+         * jnp.maximum(mask, 0).astype(jnp.float32)[:, None]).astype(x.dtype).T
+  return out[:ci], out[ci:]
+
+
+def _epilogue_gemm(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, keep, *, eps, add_input):
+  """trimul_epilogue_ln as two LayerNorm kernels, two GEMMs and one element-wise pass; on Hopper one kernel."""
+  from colabfold_kernels.packed_attn import pallas_layer_norm
+  if compute_capability() == 90 and add_input and x.dtype in (jnp.bfloat16, jnp.float16):
+    # the LayerNorms folded into one Mosaic GPU kernel's two products, the gate and residual in its epilogue (hopper_epi)
+    from colabfold_kernels import hopper_epi  # pylint: disable=g-import-not-at-top
+    m = x.shape[0]
+    if hopper_epi.supported(m, x_cm.shape[0], x.shape[1], wo.shape[1]) and wo.shape[1] == x.shape[1]:
+      k = jnp.ones((m,), x.dtype) if keep is None else keep.reshape(m)
+      return hopper_epi.epilogue(x_cm, x, _row_stats(x_cm, 0, eps, k), _row_stats(x, 1, eps), k, in_scale, in_offset,
+                                 ln_scale, ln_offset, wo, bo, wg, bg)
+  if keep is not None:  # the product read as zeros where keep leaves a row out, as the kernels read it
+    x_cm = jnp.where(keep.reshape(1, -1) > 0, x_cm, 0)
+  y = pallas_layer_norm(x_cm.T, ln_scale, ln_offset, eps=eps, out_dtype=x.dtype)
+  a = pallas_layer_norm(x, in_scale, in_offset, eps=eps, out_dtype=x.dtype)
+  out = jnp.dot(y, wo.astype(x.dtype)).astype(jnp.float32) + bo.astype(jnp.float32)
+  out = out * jax.nn.sigmoid(jnp.dot(a, wg.astype(x.dtype)).astype(jnp.float32) + bg.astype(jnp.float32))
+  return (out + x.astype(jnp.float32) if add_input else out).astype(x.dtype)
+
+
 @layered.jit(static_argnames=("eps", "block_m", "fp8", "transpose", "pad", "tanh_gate"))
 def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5, block_m=64, fp8=False,
                        transpose=False, pad=1, tanh_gate=False):
@@ -411,6 +562,9 @@ def ln_gated_dual_proj(x, ln_scale, ln_offset, wp, bp, wg, bg, mask, *, eps=1e-5
   activation = tanh_sigmoid if tanh_gate else jax.nn.sigmoid
   K = x.shape[-1]
   ci = wp.shape[1] // 2
+  if _gemm_form(K, x.size // K) and not fp8 and (x.ndim == 2 or not transpose and pad == 1):
+    left, right = _ln_gdp_gemm(x.reshape(-1, K), ln_scale, ln_offset, wp, bp, wg, bg, mask.reshape(-1), eps=eps)
+    return left.reshape(ci, *x.shape[:-1]), right.reshape(ci, *x.shape[:-1])
   # past 128 channels the weights stream by output column
   chunk = None if epilogue_supported(K, ci, ci) else _STREAM[2]
   block_m, num_warps = (_STREAM[0], _STREAM[1]) if chunk else (block_m, 4)
@@ -672,8 +826,10 @@ def _epilogue_tiled_kernel(x_ref, a_ref, sx_ref, sa_ref, wo_ref, wg_ref, fo_ref,
 
 def _epilogue_tiled_supported(c, ca, o):
   # at 256 channels and N = 768 the streamed epilogue is faster (1.5 against 1.75 ms); untuned on ROCm
-  return (all(w % 64 == 0 for w in (c, ca, o)) and not all(w & (w - 1) == 0 and w <= 256 for w in (c, ca, o))
-          and not is_rocm())
+  # but not on sm_120 with its one-kernel statistics (550 tokens 0.87 against 1.10 ms, 825: 1.75 against 2.36)
+  # ...nor on the A100 (512 tokens at 256 channels: 1,423 us tiled against the streamed 1,786)
+  return (all(w % 64 == 0 for w in (c, ca, o)) and not is_rocm()
+          and (compute_capability() in (80, 120) or not all(w & (w - 1) == 0 and w <= 256 for w in (c, ca, o))))
 
 
 def _epilogue_tiled(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, keep, *, eps, add_input):
@@ -684,12 +840,13 @@ def _epilogue_tiled(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, w
   (wg_s, fg) = layered.map(lambda w, s, f, b: _fold(w, s, f, b, x.dtype), wg, in_scale, in_offset, bg)
   keep = jnp.ones((m,), x.dtype) if keep is None else keep.reshape(m)
   # the product's statistics over what the kernel reads: rows keep leaves out as zeros
-  sx = _row_stats(jnp.where(keep[None, :] > 0, x_cm, 0), 0, eps)
+  sx = _row_stats(x_cm, 0, eps, keep)
+  tile_m, tile_n = _tiled_tiles(o)
   return layered.pallas_call(
-      functools.partial(_epilogue_tiled_kernel, m=m, c=c, ca=ca, block_m=_TILED[0], block_n=_TILED[1], block_k=64,
+      functools.partial(_epilogue_tiled_kernel, m=m, c=c, ca=ca, block_m=tile_m, block_n=tile_n, block_k=64,
                         add_input=add_input),
       weights=(4, 5, 6, 7),
-      grid=_tile_grid(pl.cdiv(m, _TILED[0]), o // _TILED[1], True),
+      grid=_tile_grid(pl.cdiv(m, tile_m), o // tile_n, True),
       out_shape=jax.ShapeDtypeStruct((m, o), x.dtype),
       compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=3), name="trimul_epilogue",
   )(x_cm, x, sx, _row_stats(x, 1, eps), wo_s, wg_s, fo, fg, keep)
@@ -705,6 +862,9 @@ def trimul_epilogue_ln(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo
   tanh_gate: the gate's sigmoid as transition.tanh_sigmoid (the whole-tile kernel).
   """
   c, ca, o = x_cm.shape[0], x.shape[1], wo.shape[1]
+  if _gemm_form(ca, x.shape[0]) and c == ca == o:
+    return _epilogue_gemm(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, keep, eps=eps,
+                          add_input=add_input)
   if not (epilogue_supported(c, ca, o) or stream_supported(c, ca, o) or _epilogue_tiled_supported(c, ca, o)):
     return ref_trimul_epilogue_ln(x_cm, x, in_scale, in_offset, ln_scale, ln_offset, wo, bo, wg, bg, keep, eps=eps,
                                   add_input=add_input).astype(x.dtype)

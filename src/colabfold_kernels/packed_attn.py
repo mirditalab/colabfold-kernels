@@ -23,15 +23,18 @@ from colabfold_kernels import layered, regcap
 
 _dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
 SLOT_LOOP = True
+WIDE_SPLIT = True
+# compute capabilities whose half-precision attention takes the narrow-tile options below
+HALF_TUNED_CC = (80, 90)
 GEMM_KEEP = True
 
 
 @layered.jit(static_argnames=(
     "sm_scale", "column", "block_q", "block_k", "num_warps", "num_stages", "half", "out_dtype", "group", "trim",
-    "maxnreg", "bias_ready"))
+    "maxnreg", "bias_ready", "seq_minor"))
 def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, column=False, block_q=None,
                      block_k=None, num_warps=None, num_stages=None, half=None, out_dtype=None, group=None, trim=False,
-                     maxnreg=None, bias_ready=False):
+                     maxnreg=None, bias_ready=False, seq_minor=False):
   """p [X, Y, G, H, D] (G = 3, or 4 with a gate); bias [H, Sq, Sk] or None; kmask [batch, Sk] bool;
   gate_bias [H, D] when G == 4. Rows: batch X, sequence Y; column: batch Y, sequence X.
   kv [X, Y, 2, H, D], the k and v slots in e4m3, leaves p with q and the gate: both dots then run e4m3.
@@ -41,9 +44,16 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   trim: skip what padding costs (see trim_limits): a row's key blocks past its last unmasked key, and every query past
   the last token any row lets through; those queries and rows with no unmasked key give zeros.
   bias_ready: the bias comes [H, Sq, bias_stride(Sk)] in the half softmax's own form (f16, times -log2 e, the padding
-  columns unwritten), as ln_projection's bias_rows writes it: no conversion pass over it here."""
+  columns unwritten), as ln_projection's bias_rows writes it: no conversion pass over it here.
+  seq_minor (rows only): p is [X, G, H, Y, D], ln_projection's seq_minor layout - a (slot, head)'s keys contiguous
+  along the sequence, where the packed layout spreads a key tile's 64-byte pieces over a kilobyte each. The A100's
+  triangle attention at 264 / 528 / 1,048 tokens: 0.164 -> 0.156, 0.772 -> 0.742, 5.42 -> 5.30 ms, the same bits."""
   kmask, lead, limits = split_kmask(kmask)
-  X, Y, G, H, D = p.shape
+  if seq_minor:
+    assert not column and kv is None
+    X, G, H, Y, D = p.shape
+  else:
+    X, Y, G, H, D = p.shape
   rocm = is_rocm()
   half = (p.dtype == jnp.float16 and kv is None) if half is None else half
   assert not (half and kv is not None)
@@ -54,9 +64,31 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   chunks = _chunks(D)
   dk = chunks[-1][0] + chunks[-1][1]
   biased = bias is not None
+  # a wide pair's triangle attention (256 channels and up: Chai-1's 4 heads of 64, IntelliFold-2's 8 of 64, Protenix-2's
+  # 8 of 32, OpenDDE's 12 of 32; f16, biased, gated), swept at 512 tokens on the A100 and the H100. us a call, as it
+  # was -> with these: A100 4x64 rows 1,113 -> 996, columns 1,111 -> 1,037; 8x64 2,149 -> 1,939, 2,170 -> 2,056; 8x32
+  # rows 1,287 -> 1,208; 12x32 rows 1,955 -> 1,816 (their columns level). H100 4x64 623 -> 564, 753 -> 585; 8x64
+  # 1,199 -> 1,074, 1,450 -> 1,111; 8x32 762 -> 701, 775 -> 716; 12x32 1,130 -> 1,038, 1,137 -> 1,059
+  wide_pair = (half and biased and gate_bias is not None and kv is None and not rocm and H * D >= 256 and nb == s
+               and D in (32, 64) and block_q is None and block_k is None and num_warps is None and maxnreg is None
+               and num_stages is None and compute_capability() in (80, 90))
+  if wide_pair and compute_capability() == 90:
+    if D == 64:
+      block_q, block_k, num_warps, num_stages, maxnreg = 128, 32, 4, 3, 128
+    elif column:
+      block_q, block_k, num_warps, num_stages, maxnreg = 128, 64, 4, 2, 128
+    else:
+      block_q, block_k, num_warps, num_stages, maxnreg = 64, 64, 2, 2, 128
+  elif wide_pair and (D == 64 or not column):
+    if D == 64 and column:
+      block_q, block_k, num_warps, num_stages, maxnreg = 128, 32, 4, 2, 128
+    elif D == 64:
+      block_q, block_k, num_warps, num_stages = 128, 64, 4, 3
+    else:
+      block_q, block_k, num_warps, num_stages, maxnreg = 128, 32, 4, 3, 128
   # the A100's triangle attention (4 heads of 32, f16, biased): Triton's own register choice for 64 queries on 2 warps
   # halves the warps an SM holds; capped (regcap) that form wins for rows and short columns, longer columns cap at 96
-  if (half and biased and gate_bias is not None and kv is None and not rocm and H * D == 128 and D == 32
+  elif (half and biased and gate_bias is not None and kv is None and not rocm and H * D == 128 and D == 32
       and block_q is None and block_k is None and num_warps is None and maxnreg is None
       and compute_capability() in HBM_CC):
     if not column or s < 192:
@@ -67,6 +99,11 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
         block_q, num_warps, maxnreg = 128, 4, 128
       elif not column and s >= 512:
         block_q, num_warps, maxnreg = 128, 4, 96
+        # seq_minor's contiguous keys take 64 a tile from 768 tokens, under 160 registers and three stages: 784 / 912 /
+        # 1,048 / 1,304 tokens 2.24 -> 2.17, 3.50 -> 3.35, 5.30 -> 5.19, 9.97 -> 9.64 ms (656: 1% slower)
+        if seq_minor and s >= 768 and num_stages is None:
+          # (uncapped from 1,024: 1,048 / 1,304 tokens 5.20 -> 5.12, 9.64 -> 9.55 ms; slower uncapped below)
+          block_k, maxnreg, num_stages = 64, 160 if s < 1024 else None, 3
     else:
       maxnreg = 128 if s % 128 == 0 else 96  # (128 with no query left over)
   # AF2's MSA attention on the A100 (8 heads of 32, f16), capped the same way: rows (biased) from 64 MSA rows, columns
@@ -121,6 +158,10 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
     q_spec = lambda slot: pl.BlockSpec((block_q, None, None, None, dk), at(lambda i, h, j: (i, j, slot, h, 0)))
     kv_spec = lambda slot: pl.BlockSpec((s, None, None, None, dk), at(lambda i, h, j: (0, j, slot, h, 0)))
     o_spec = pl.BlockSpec((block_q, None, None, dk), at(lambda i, h, j: (i, j, h, 0)))
+  elif seq_minor:
+    q_spec = lambda slot: pl.BlockSpec((None, None, None, block_q, dk), at(lambda i, h, j: (j, slot, h, i, 0)))
+    kv_spec = lambda slot: pl.BlockSpec((None, None, None, s, dk), at(lambda i, h, j: (j, slot, h, 0, 0)))
+    o_spec = pl.BlockSpec((None, block_q, None, dk), at(lambda i, h, j: (j, i, h, 0)))
   else:
     q_spec = lambda slot: pl.BlockSpec((None, block_q, None, None, dk), at(lambda i, h, j: (j, i, slot, h, 0)))
     kv_spec = lambda slot: pl.BlockSpec((None, s, None, None, dk), at(lambda i, h, j: (j, 0, slot, h, 0)))
@@ -157,10 +198,20 @@ def packed_attention(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, colum
   if gated:
     in_specs += [q_spec(gs), pl.BlockSpec((None, dk), at(lambda i, h, j: (h, 0)))]
     args += [p, gate_bias]
+  # The A100's half path (from the A100 pull request, colabfold-kernels#7): P.V accumulated in f16 and the row maximum
+  # taken in f32; the row sum's dot one tensor-core tile wide; the last q block, which holds s % block_q queries and
+  # costs a whole block's time, on a narrow tile when they fit half block_q or less; the last key tile 16 keys wide
+  # when s % block_k fit. Triangle attention at 522 residues: 561 -> 307 ms of a 1,306 ms AlphaFold 2 fold.
+  a100_half = bool(half) and not rocm and not fp8 and compute_capability() in HALF_TUNED_CC
+  tail = s % block_q
+  narrow = max(16, 1 << (tail - 1).bit_length()) if a100_half and tail else None
+  narrow = (narrow, block_k) if narrow and narrow <= block_q // 2 else None
   return layered.pallas_call(
       functools.partial(_kernel, sm_scale=sm_scale, block_q=block_q, block_k=block_k, sq=s, d=D,
                         chunks=chunks, gated=gated, fp8=fp8, prefix=True, half=half, group=group or 1, trim=trim,
-                        log2_bias=log2_bias, biased=biased),
+                        log2_bias=log2_bias, biased=biased, acc16=a100_half, max32=a100_half,
+                        sum_cols=8 if a100_half else 16, narrow=narrow,
+                        tail_k=16 if a100_half and block_k > 16 and 0 < s % block_k <= 16 else None),
       grid=grid,
       in_specs=in_specs,
       out_specs=o_spec,
@@ -240,12 +291,13 @@ def bias_stride(s):
 
 
 def attention_via(p, bias, kmask, gate_bias=None, kv=None, *, sm_scale, column=False, attention, out_dtype=None,
-                  trim=False, bias_ready=False):
+                  trim=False, bias_ready=False, seq_minor=False):
   """packed_attention through a differentiable heads-major attention(q, k, v, mask_bias, bias, scale):
   the backward's reference, so the backward runs that kernel's backward."""
   kmask = split_kmask(kmask)[0]
   if bias_ready:
     bias = bias[..., :kmask.shape[1]].astype(jnp.float32) / -LOG2E
+  p = jnp.transpose(p, (0, 3, 1, 2, 4)) if seq_minor else p
   p = p if kv is None else unsplit_kv(p, kv)
   pp = jnp.swapaxes(p, 0, 1) if column else p
   q, k, v = (jnp.swapaxes(pp[:, :, i], 1, 2) for i in range(3))
@@ -266,10 +318,33 @@ def projection_supported(*widths):
 
 def slab_index(start, slab):
   """The rows of a whole [M, ...] array a slab (m, seg, stride) maps its m rows to: start + (r // seg) * stride + r % seg,
-  start an int32 [1]. A slab of whole pair rows is one segment; a slab of columns one segment a row, strided by it."""
+  start an int32 [1]. A slab of whole pair rows is one segment; a slab of columns one segment a row, strided by it.
+  seg 'T' (transposed_slab): row r of a square [stride, stride] of rows maps to its transpose's, start unused."""
   m, seg, stride = slab
   r = jnp.arange(m)
+  if seg == 'T':
+    return (r % stride) * stride + r // stride
   return start.reshape(-1)[0] + (r // seg) * stride + r % seg
+
+
+def transposed_slab(n):
+  """The slab that reads (ln_projection) or updates (output_projection) a square pair [n * n, ...] transposed: row
+  i * n + j is the pair's j * n + i. Column attention over the pair is then row attention over what ln_projection
+  wrote, its keys contiguous - on the A100 5% of the attention (528 tokens: 0.817 -> 0.770 ms) for 0.011 ms in the two
+  projections; start is unused (zeros)."""
+  return (n * n, 'T', n)
+
+
+def transposed_columns():
+  """Whether column attention over a square pair is faster as row attention over transposed_slab's projection (the
+  A100; elsewhere unmeasured)."""
+  return compute_capability() == 80 and not is_rocm()
+
+
+def seq_minor_layout(s):
+  """Whether a triangle attention over s tokens runs faster from ln_projection's seq_minor layout (the A100 from 192
+  tokens: below, the projection and the attention are both level or slower)."""
+  return compute_capability() == 80 and not is_rocm() and s >= 192
 
 
 def slab_rows(x, start, slab):
@@ -281,6 +356,8 @@ def _slab_index(start_ref, slab, block_m):
   """In a kernel: slab_index for this program's block of rows; slab is (seg, stride)."""
   seg, stride = slab
   r = pl.program_id(0) * block_m + jnp.arange(block_m)
+  if seg == 'T':  # the transpose of a square [stride, stride] of rows
+    return (r % stride) * stride + r // stride
   return start_ref[0] + (r // seg) * stride + r % seg
 
 
@@ -290,7 +367,7 @@ def ln_projection_supported(a, n=None):
 
 
 def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, heads, f8_slots, f8_scales, keep, slab,
-                    bias_dot, slab_loop=False, columns=128, bias_rows=None):
+                    bias_dot, slab_loop=False, columns=128, bias_rows=None, seq_minor=None):
   # refs: w [slots, a, n] if slots, wb [a, heads padded] (bias_dot) or [heads, a] if heads, keep [block_m] if keep, then
   # the outputs in the same order, the e4m3 one last
   refs = list(refs)
@@ -324,6 +401,13 @@ def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, hea
       def body(g, carry):
         for c0 in range(0, n, chunk):
           out = _dot(y, w_ref[g, :, pl.ds(c0, chunk)])
+          if seq_minor is not None:
+            # p_ref the whole [X * slots * H * Y, D] output: this (slot, head)'s chunk at the block's Y positions
+            sy, sh = seq_minor
+            r = pl.program_id(0) * block_m + jnp.arange(block_m)
+            at = (r // sy) * (slots * sh * sy) + (g * sh + c0 // chunk) * sy + r % sy
+            plgpu.store(p_ref.at[at], out.astype(p_ref.dtype), mask=rows[:, None])
+            continue
           plgpu.store(p_ref.at[:, pl.ds(pl.multiple_of(g * n + c0, chunk), chunk)], out.astype(p_ref.dtype),
                       mask=rows[:, None])
         return carry
@@ -364,10 +448,10 @@ def _ln_proj_kernel(x_ref, s_ref, offset_ref, *refs, eps, m, block_m, slots, hea
 
 
 @layered.jit(static_argnames=("eps", "block_m", "num_warps", "num_stages", "f8_slots", "f8_scales",
-                                             "p_dtype", "slab", "columns", "maxnreg", "bias_rows"))
+                                             "p_dtype", "slab", "columns", "maxnreg", "bias_rows", "seq_minor"))
 def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None, *, eps=1e-5, block_m=None,
                   num_warps=None, num_stages=None, f8_slots=(), f8_scales=None, p_dtype=None, slab=None,
-                  columns=None, maxnreg=None, bias_rows=None):
+                  columns=None, maxnreg=None, bias_rows=None, seq_minor=None):
   """LN(x) projected by each slot of w and by wb, from one read of x [M, a].
 
   w [G, a, n] gives p [M, G*n], the packed projection; wb [a, h] gives the bias channel-major [h, M].
@@ -380,6 +464,10 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   in place (a slab of triangle attention's batch, no copy of it).
   bias_rows (Y, stride): the M rows are [X, Y]; the bias comes [h, X * stride] in packed_attention's bias_ready form,
   each x's Y values at the start of its stride (bias_stride), so the attention makes no pass over it.
+  seq_minor (Y, H): p comes [M / Y * G * H * Y, n / H], that is [X, G, H, Y, D] flat - packed_attention's seq_minor
+  layout, each (slot, head) written as its own chunk at the block's Y positions (the A100, w with no keep or e4m3
+  slots). Faster to write than the packed layout too: 264 / 528 / 1,048 tokens 0.106 -> 0.101, 0.332 -> 0.315,
+  1.186 -> 1.141 ms.
   """
   f8_scales = f8_scales or (1.0,) * len(f8_slots)
   m, a = x.shape
@@ -391,23 +479,31 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
   m = x.shape[0] if slab is None else slab[0]
   # keep only promises zeros in row blocks it leaves out entirely, and LN-projected padding rows are masked downstream
   # by every caller: the GEMM path takes keep too
-  if (ampere_or_newer() and a == 256 and w is not None and wb is None and not f8_slots and (keep is None or GEMM_KEEP)
-      and block_m is None and num_warps is None and num_stages is None):
+  # ...and with the bias heads too (a 256-channel pair's triangle attention: Chai-1, Protenix-2) on the HBM cards: the
+  # slots through the GEMM below and the heads from this kernel alone. H100, 512 tokens, 4 x 256 outputs and 4 heads:
+  # 1,168 us as one kernel (32-row blocks, each streaming the weights), 319 us split
+  split_bias = (wb is not None and cc in HBM_CC and slab is None and bias_rows is None and WIDE_SPLIT)
+  if (ampere_or_newer() and a == 256 and w is not None and (wb is None or split_bias) and not f8_slots
+      and (keep is None or GEMM_KEEP) and block_m is None and num_warps is None and num_stages is None):
     # on an A100 at 256 channels, 32-row blocks stream 512 KB of weights each (2.16 GB at 512x264); writing the
     # normed rows directly in p_dtype (f16 for half_attention) lets cuBLAS run one native GEMM with no conversion pass
     dt = p_dtype or x.dtype
     from colabfold_kernels import small
-    if small.supported(m, a, w.shape[0] * w.shape[2]) and slab is None:
+    if small.supported(m, a, w.shape[0] * w.shape[2]) and slab is None and wb is None:
       # a single sequence's MSA: the LayerNorm and the projection in one kernel over the weights' columns (small.py),
       # where a LayerNorm kernel and a GEMM ran
       wk = layered.map(lambda t: jnp.moveaxis(t.astype(dt), 0, 1).reshape(a, -1), w)
       return small.ln_linear(x, ln_scale, ln_offset, wk, out_dtype=dt), None
     y = pallas_layer_norm(x, ln_scale, ln_offset, eps=eps, out_dtype=dt)
-    return jnp.dot(y, jnp.moveaxis(w.astype(dt), 0, 1).reshape(a, -1)), None
+    bias = None
+    if wb is not None:
+      bias = ln_projection(x, ln_scale, ln_offset, None, wb, keep, eps=eps)[1]
+    return jnp.dot(y, jnp.moveaxis(w.astype(dt), 0, 1).reshape(a, -1)), bias
   # swept on the L40S at the triangle attention's 4 x 128 outputs: 30% over 64 rows x 4 warps; on the A100 128 x 8 is
   # 1.15-2.08x over 64 x 4 up to 128 channels, 32 x 4 1.15x at 256 (where 64 x 4 is 2.4x slower); on sm_120 at 128 channels
   # 64 x 8 is 1.39x over 32 x 8 at 1,024 tokens (1.45 -> 1.04 ms) and 1.37x at 512 (weights re-read from L2 per block)
   columns_, maxnreg_ = columns, maxnreg
+  tiles_default = block_m is None and num_warps is None and maxnreg is None
   columns, maxnreg = 128, None
   if block_m is None or num_warps is None:
     if cc in HBM_CC and a <= 128 and m < 16_384 and w is not None and not f8_slots:
@@ -436,6 +532,12 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
     block_m, num_warps = block_m or m_, num_warps or w_
   if columns_ is not None:
     columns, maxnreg = columns_, maxnreg_
+  if seq_minor is not None:
+    assert w is not None and keep is None and not f8_slots and SLOT_LOOP and cc == 80 and a <= 128
+    columns = w.shape[2] // seq_minor[1]
+    if tiles_default:
+      # swept at 136..1,048 tokens: 128 rows on 4 warps under a 160-register cap, 64 rows uncapped past 600,000 rows
+      block_m, num_warps, maxnreg = (128, 4, 160) if m < 600_000 else (64, 4, None)
   # the A100 to 128 channels: two stages with these tiles (three for a small pair), keep's branch included
   num_stages = num_stages or (3 if cc in HBM_CC and a <= 128 and w is not None and m < 8192 else 2)
   slots = 0 if w is None else w.shape[0]
@@ -447,8 +549,13 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
     n = w.shape[2]
     in_specs.append(pl.BlockSpec(w.shape, lambda i: (0, 0, 0)))
     args.append(w)
-    out_specs.append(pl.BlockSpec((block_m, (slots - len(f8_slots)) * n), lambda i: (i, 0)))
-    out_shape.append(jax.ShapeDtypeStruct((m, (slots - len(f8_slots)) * n), p_dtype or x.dtype))
+    if seq_minor is not None:
+      shape = (m * slots * seq_minor[1], n // seq_minor[1])
+      out_specs.append(pl.BlockSpec(shape, lambda i: (0, 0)))
+      out_shape.append(jax.ShapeDtypeStruct(shape, p_dtype or x.dtype))
+    else:
+      out_specs.append(pl.BlockSpec((block_m, (slots - len(f8_slots)) * n), lambda i: (i, 0)))
+      out_shape.append(jax.ShapeDtypeStruct((m, (slots - len(f8_slots)) * n), p_dtype or x.dtype))
   # the bias heads as one dot where that pays (sm_80); elsewhere row reductions: the dot pads a few heads to 16 columns
   bias_dot = cc in HBM_CC
   if heads:
@@ -476,7 +583,7 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
       functools.partial(_ln_proj_kernel, eps=eps, m=m, block_m=block_m, slots=slots, heads=heads,
                         f8_slots=f8_slots, f8_scales=f8_scales, keep=keep is not None, bias_dot=bias_dot,
                         slab=None if slab is None else slab[1:], slab_loop=SLOT_LOOP and cc in HBM_CC and a <= 128,
-                        columns=columns, bias_rows=bias_rows),
+                        columns=columns, bias_rows=bias_rows, seq_minor=seq_minor),
       grid=(pl.cdiv(m, block_m),),
       in_specs=in_specs,
       out_specs=out_specs,
@@ -492,15 +599,19 @@ def ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None
 
 
 def ref_ln_projection(x, ln_scale, ln_offset, w=None, wb=None, keep=None, start=None, *, eps=1e-5, f8_slots=(),
-                      f8_scales=None, p_dtype=None, slab=None, bias_rows=None):
+                      f8_scales=None, p_dtype=None, slab=None, bias_rows=None, seq_minor=None):
   if bias_rows is not None:
     out = ref_ln_projection(x, ln_scale, ln_offset, w, wb, keep, start, eps=eps, f8_slots=f8_slots,
-                            f8_scales=f8_scales, p_dtype=p_dtype, slab=slab)
+                            f8_scales=f8_scales, p_dtype=p_dtype, slab=slab, seq_minor=seq_minor)
     sy, sp = bias_rows
     b = (out[1].reshape(out[1].shape[0], -1, sy) * -LOG2E).astype(jnp.float16)
     return (out[0], jnp.pad(b, ((0, 0), (0, 0), (0, sp - sy))).reshape(b.shape[0], -1), *out[2:])
   x = x if slab is None else slab_rows(x, start, slab)
   y = ref_ln(x.astype(jnp.float32), ln_scale, ln_offset, eps)
+  if seq_minor is not None:
+    sy, sh = seq_minor
+    p = jnp.einsum('ma,gan->mgn', y, w.astype(jnp.float32)).reshape(-1, sy, w.shape[0], sh, w.shape[2] // sh)
+    return jnp.transpose(p, (0, 2, 3, 1, 4)).reshape(-1, w.shape[2] // sh), None if wb is None else (y @ wb.astype(jnp.float32)).T
   b = None if wb is None else (y @ wb.astype(jnp.float32)).T
   if w is None:
     return None, b
@@ -649,4 +760,160 @@ def ref_output_projection(o, w, b, residual=None, keep=None, start=None, *, slab
   out = o.astype(jnp.float32) @ w.astype(jnp.float32) + b.astype(jnp.float32)
   if slab is not None:
     return residual.astype(jnp.float32).at[slab_index(start, slab)].add(out)
+  return out if residual is None else out + residual.astype(jnp.float32)
+
+
+# ---- AlphaFold 2 MSAColumnGlobalAttention (the extra MSA stack)
+def global_attention_supported(c, h, d, o):
+  hd = h * d
+  return (c & (c - 1) == 0 and 16 <= c <= 128 and hd & (hd - 1) == 0 and 16 <= hd <= 128
+          and o & (o - 1) == 0 and 16 <= o <= 128 and d >= 8 and d & (d - 1) == 0)
+
+
+def _ga_single_kernel(x_ref, s_ref, o_ref, vw_ref, gw_ref, gb_ref, ow_ref, ob_ref, *rest, b, block_b, h, d, eps,
+                      add_input):
+  r_ref, out_ref = rest if len(rest) == 2 else (None, rest[0])
+  cols = (pl.program_id(0) * block_b + jnp.arange(block_b)) < b
+  x = plgpu.load(x_ref, mask=cols[:, None], other=0.0).astype(jnp.float32)
+  y = ln_rows(x, s_ref, o_ref, eps).astype(x_ref.dtype)
+  v = _dot(y, vw_ref[...]).astype(x_ref.dtype).astype(jnp.float32)
+  g = jax.nn.sigmoid(_dot(y, gw_ref[...]) + gb_ref[...][None, :].astype(jnp.float32))
+  gated = (g.reshape(block_b, h, d) * v[:, None, :]).reshape(block_b, h * d).astype(x_ref.dtype)
+  out = _dot(gated, ow_ref[...]) + ob_ref[...][None, :].astype(jnp.float32)
+  if add_input:
+    out = out + x
+  elif r_ref is not None:
+    out = out + plgpu.load(r_ref, mask=cols[:, None], other=0.0).astype(jnp.float32)
+  plgpu.store(out_ref, out.astype(out_ref.dtype), mask=cols[:, None])
+
+
+def _ga_in_kernel(x_ref, m_ref, s_ref, o_ref, kw_ref, vw_ref, k_out, v_out, b_out, qp_out, mp_out, *, s, block_s, eps,
+                  big_neg):
+  rows = (pl.program_id(1) * block_s + jnp.arange(block_s)) < s
+  x = plgpu.load(x_ref, mask=rows[:, None], other=0.0).astype(jnp.float32)
+  y = ln_rows(x, s_ref, o_ref, eps).astype(x_ref.dtype)
+  m = plgpu.load(m_ref, mask=rows, other=0.0).astype(jnp.float32)
+  plgpu.store(k_out, _dot(y, kw_ref[...]).astype(x_ref.dtype), mask=rows[:, None])
+  plgpu.store(v_out, _dot(y, vw_ref[...]).astype(x_ref.dtype), mask=rows[:, None])
+  plgpu.store(b_out, (big_neg * (1.0 - m)).astype(b_out.dtype), mask=rows)
+  qp_out[...] = jnp.sum(y.astype(jnp.float32) * m[:, None], axis=0, keepdims=True)
+  mp_out[...] = jnp.sum(m, axis=0, keepdims=True)[:, None]
+
+
+def _ga_out_kernel(x_ref, s_ref, o_ref, wavg_ref, gw_ref, gb_ref, ow_ref, ob_ref, *rest, s, b, step, block_b, eps,
+                   add_input):
+  r_ref, out_ref = rest if len(rest) == 2 else (None, rest[0])
+  cols = (pl.program_id(0) * block_b + jnp.arange(block_b)) < b
+  s0 = pl.program_id(1) * step
+  sc = s_ref[...].astype(jnp.float32)[None, :]
+  of = o_ref[...].astype(jnp.float32)[None, :]
+  wavg = plgpu.load(wavg_ref, mask=cols[:, None], other=0.0).astype(jnp.float32)
+  gw_v = gw_ref[...]
+  gb_v = gb_ref[...].astype(jnp.float32)[None, :]
+  ow_v = ow_ref[...]
+  ob_v = ob_ref[...].astype(jnp.float32)[None, :]
+
+  def body(t, _):
+    valid = ((s0 + t) < s) & cols
+    x = plgpu.load(x_ref.at[t, :, :], mask=valid[:, None], other=0.0).astype(jnp.float32)
+    mean = jnp.mean(x, axis=-1, keepdims=True)
+    d = x - mean
+    y = (d * jax.lax.rsqrt(jnp.mean(d * d, axis=-1, keepdims=True) + eps) * sc + of).astype(x_ref.dtype)
+    g = jax.nn.sigmoid(_dot(y, gw_v) + gb_v)
+    gated = (g * wavg).astype(x_ref.dtype)
+    out = _dot(gated, ow_v) + ob_v
+    if add_input:
+      out = out + x
+    elif r_ref is not None:
+      out = out + plgpu.load(r_ref.at[t, :, :], mask=valid[:, None], other=0.0).astype(jnp.float32)
+    plgpu.store(out_ref.at[t, :, :], out.astype(out_ref.dtype), mask=valid[:, None])
+    return None
+
+  jax.lax.fori_loop(0, step, body, None)
+
+
+@functools.partial(jax.jit, static_argnames=("eps", "add_input"))
+def global_attention(x, mask, ln_scale, ln_offset, qw, kw, vw, gw, gb, ow, ob, residual=None, *, eps=1e-5,
+                     add_input=False):
+  """MSAColumnGlobalAttention in place on x [S, B, C] without transposing [S, B, C] <-> [B, S, C] or materializing
+  the [S, B, H*D] gate tensor."""
+  S, B, C = x.shape
+  H, D = gb.shape
+  O = ow.shape[-1]
+  block_b = 64
+  extra = [] if residual is None or add_input else [residual]
+  if S == 1:
+    vec = lambda n: pl.BlockSpec((n,), lambda jb: (0,))
+    row_spec = pl.BlockSpec((None, block_b, O), lambda jb: (0, jb, 0))
+    return pl.pallas_call(
+        functools.partial(_ga_single_kernel, b=B, block_b=block_b, h=H, d=D, eps=eps, add_input=add_input),
+        grid=(pl.cdiv(B, block_b),),
+        in_specs=[pl.BlockSpec((None, block_b, C), lambda jb: (0, jb, 0)), vec(C), vec(C),
+                  pl.BlockSpec((C, D), lambda jb: (0, 0)), pl.BlockSpec((C, H * D), lambda jb: (0, 0)), vec(H * D),
+                  pl.BlockSpec((H * D, O), lambda jb: (0, 0)), vec(O)] + [row_spec] * len(extra),
+        out_specs=row_spec,
+        out_shape=jax.ShapeDtypeStruct((1, B, O), x.dtype),
+        compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1),
+        name="global_attention_single",
+    )(x, ln_scale, ln_offset, vw, gw.reshape(C, H * D), gb.reshape(H * D), ow.reshape(H * D, O), ob, *extra)
+  block_s = 128
+  ns = pl.cdiv(S, block_s)
+  big_neg = -1e4 if x.dtype == jnp.float16 else -1e9
+  clip = 1e4 if x.dtype == jnp.float16 else 1e8
+  ko, vo, bo, qp, mp = pl.pallas_call(
+      functools.partial(_ga_in_kernel, s=S, block_s=block_s, eps=eps, big_neg=big_neg),
+      grid=(B, ns),
+      in_specs=[pl.BlockSpec((block_s, None, C), lambda b, i: (i, b, 0)),
+                pl.BlockSpec((block_s, None), lambda b, i: (i, b)),
+                pl.BlockSpec((C,), lambda b, i: (0,)), pl.BlockSpec((C,), lambda b, i: (0,)),
+                pl.BlockSpec((C, D), lambda b, i: (0, 0)), pl.BlockSpec((C, D), lambda b, i: (0, 0))],
+      out_specs=[pl.BlockSpec((None, block_s, D), lambda b, i: (b, i, 0)),
+                 pl.BlockSpec((None, block_s, D), lambda b, i: (b, i, 0)),
+                 pl.BlockSpec((None, block_s), lambda b, i: (b, i)),
+                 pl.BlockSpec((None, 1, C), lambda b, i: (b, i, 0)),
+                 pl.BlockSpec((None, 1, 1), lambda b, i: (b, i, 0))],
+      out_shape=[jax.ShapeDtypeStruct((B, S, D), x.dtype), jax.ShapeDtypeStruct((B, S, D), x.dtype),
+                 jax.ShapeDtypeStruct((B, S), x.dtype), jax.ShapeDtypeStruct((B, ns, C), jnp.float32),
+                 jax.ShapeDtypeStruct((B, ns, 1), jnp.float32)],
+      compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=2),
+      name="global_attention_in",
+  )(x, mask, ln_scale, ln_offset, kw, vw)
+  q_avg = (jnp.sum(qp, axis=1) / (jnp.sum(mp, axis=1) + 1e-10)).astype(x.dtype)
+  q = jnp.einsum('ba,ahc->bhc', q_avg, qw) * (D ** -0.5)
+  logits = jnp.clip(jnp.einsum('bhc,bkc->bhk', q, ko) + bo[:, None, :], -clip, clip)
+  w_avg = jnp.einsum('bhk,bkc->bhc', jax.nn.softmax(logits), vo).reshape(B, H * D)
+  step = min(16, S)
+  vec2 = lambda n: pl.BlockSpec((n,), lambda jb, is_: (0,))
+  tile_spec = pl.BlockSpec((step, block_b, O), lambda jb, is_: (is_, jb, 0))
+  return pl.pallas_call(
+      functools.partial(_ga_out_kernel, s=S, b=B, step=step, block_b=block_b, eps=eps, add_input=add_input),
+      grid=(pl.cdiv(B, block_b), pl.cdiv(S, step)),
+      in_specs=[pl.BlockSpec((step, block_b, C), lambda jb, is_: (is_, jb, 0)), vec2(C), vec2(C),
+                pl.BlockSpec((block_b, H * D), lambda jb, is_: (jb, 0)),
+                pl.BlockSpec((C, H * D), lambda jb, is_: (0, 0)), vec2(H * D),
+                pl.BlockSpec((H * D, O), lambda jb, is_: (0, 0)), vec2(O)] + [tile_spec] * len(extra),
+      out_specs=tile_spec,
+      out_shape=jax.ShapeDtypeStruct((S, B, O), x.dtype),
+      compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1),
+      name="global_attention_out",
+  )(x, ln_scale, ln_offset, w_avg, gw.reshape(C, H * D), gb.reshape(H * D), ow.reshape(H * D, O), ob, *extra)
+
+
+def ref_global_attention(x, mask, ln_scale, ln_offset, qw, kw, vw, gw, gb, ow, ob, residual=None, *, eps=1e-5,
+                         add_input=False):
+  D = kw.shape[-1]
+  y = ref_ln(x.astype(jnp.float32), ln_scale, ln_offset, eps)
+  m = mask.astype(jnp.float32)
+  q_avg = jnp.sum(y * m[..., None], axis=0) / (jnp.sum(m, axis=0)[:, None] + 1e-10)
+  q = jnp.einsum('ba,ahd->bhd', q_avg, qw.astype(jnp.float32)) * (D ** -0.5)
+  k = jnp.einsum('sba,ad->bsd', y, kw.astype(jnp.float32))
+  v = jnp.einsum('sba,ad->bsd', y, vw.astype(jnp.float32))
+  big_neg = -1e4 if x.dtype == jnp.float16 else -1e9
+  clip = 1e4 if x.dtype == jnp.float16 else 1e8
+  logits = jnp.clip(jnp.einsum('bhd,bsd->bhs', q, k) + big_neg * (1.0 - m.T[:, None, :]), -clip, clip)
+  w_avg = jnp.einsum('bhs,bsd->bhd', jax.nn.softmax(logits, axis=-1), v)
+  g = jax.nn.sigmoid(jnp.einsum('sba,ahd->sbhd', y, gw.astype(jnp.float32)) + gb.astype(jnp.float32))
+  out = jnp.einsum('sbhd,hdc->sbc', w_avg[None] * g, ow.astype(jnp.float32)) + ob.astype(jnp.float32)
+  if add_input:
+    return out + x.astype(jnp.float32)
   return out if residual is None else out + residual.astype(jnp.float32)

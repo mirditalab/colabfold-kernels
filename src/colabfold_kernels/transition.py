@@ -388,9 +388,16 @@ def _glu_kernel(x_ref, s_ref, o_ref_ln, wa_ref, wb_ref, wo_ref, *refs, eps, m, b
   unless_padding(keep_ref, rows, compute, padding)
 
 
+GLU_TILED_256 = (80, 90, 120)
+
+
 def _glu_tiled_runs(c, hdim):
   # past 256 channels (swept on sm_120; gfx1201 3.8-5x XLA, level with the fused kernel at 512)
-  return 256 < c <= 512 and c % 32 == 0 and hdim % 128 == 0
+  # and at 256 on sm_120 (22-33% faster from 256 to 825 tokens; unmeasured elsewhere)
+  # and at 256 on the H100 (512 tokens 3,489 -> 1,344 us, 991 tokens 13.0 -> 5.4 ms) and the A100 (4,930 -> 2,906 us): the fused kernel's 32-row blocks
+  # each stream the three weights); at 128 channels the fused kernel stays ahead there (380 against 564 us)
+  return ((256 < c or c == 256 and compute_capability() in GLU_TILED_256) and c <= 512 and c % 32 == 0
+          and hdim % 128 == 0)
 
 
 def glu_supported(c, hdim):
@@ -423,6 +430,17 @@ def _glu_up_kernel(x_ref, st_ref, wa_ref, wb_ref, fa_ref, fb_ref, *refs, activat
 _GLU_TILES = (64, 128, 32, 4, 3)
 
 
+def _glu_tiles(c):
+  """_GLU_TILES, or what a sweep at 512 tokens (hidden 4 c) found better: the H100 from 384 channels (384: 2,701 ->
+  2,534 us the transition, 512: 4,302 -> 3,809), the A100 at 512 (9,744 -> 9,287); level at the other widths."""
+  cc = compute_capability()
+  if cc == 90 and c >= 384:
+    return (128, 128, 64, 8, 3)
+  if cc == 80 and c == 512:
+    return (64, 128, 64, 4, 3)
+  return _GLU_TILES
+
+
 def _glu_tiled(x, ln_scale, ln_offset, wa, wb, wo, keep, *, eps, add_input, activation, tiles):
   """Wide channels: the LN and GLU in a tiled kernel, the hidden [M, H] through HBM to cuBLAS's second projection. The
   fused kernel's [block_m, C] accumulator leaves it one pipeline stage and 32 rows at 512 channels, 3x slower than XLA;
@@ -432,6 +450,18 @@ def _glu_tiled(x, ln_scale, ln_offset, wa, wb, wo, keep, *, eps, add_input, acti
   c, hdim = x.shape[-1], wa.shape[1]
   xf = x.reshape(-1, c)
   m = xf.shape[0]
+  if compute_capability() == 90 and activation in (jax.nn.swish, jax.nn.silu) and x.dtype in (jnp.bfloat16, jnp.float16):
+    # Hopper: one Mosaic GPU GEMM with the LayerNorm folded and the GLU in its epilogue (hopper_glu): 512 tokens on a
+    # GH200, 256 channels 1,246 -> 898 us, 384: 2,139 -> 1,526, 512: 3,327 -> 2,324
+    from colabfold_kernels import hopper_glu  # pylint: disable=g-import-not-at-top
+    if hopper_glu.supported(m, c, hdim):
+      k = jnp.ones((m,), x.dtype) if keep is None else jnp.maximum(keep.reshape(m), 0)
+      h = hopper_glu.glu_up(xf, _row_stats(xf, 1, eps), k, ln_scale, ln_offset, wa, wb)
+      if add_input and c % 128 == 0 and m % 256 == 0:
+        # the second product with the residual in its epilogue (JAX's Hopper matmul, its C operand): 256 channels
+        # 415 -> 379 us against cuBLAS and an add, 512: 999 -> 952
+        return hopper_glu.down_residual(h, wo.astype(x.dtype), xf).reshape(x.shape)
+      return (xf + jnp.dot(h, wo.astype(x.dtype)) if add_input else jnp.dot(h, wo.astype(x.dtype))).reshape(x.shape)
   zero = jnp.zeros((hdim,), jnp.float32)
   (wa_s, fa), (wb_s, fb) = _fold(wa, ln_scale, ln_offset, zero, x.dtype), _fold(wb, ln_scale, ln_offset, zero, x.dtype)
   h = pl.pallas_call(
@@ -439,9 +469,43 @@ def _glu_tiled(x, ln_scale, ln_offset, wa, wb, wo, keep, *, eps, add_input, acti
       grid=(pl.cdiv(m, bm), hdim // bn), out_shape=jax.ShapeDtypeStruct((m, hdim), x.dtype),
       compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=stages), name="glu_transition_up",
   )(xf, _row_stats(xf, 1, eps), wa_s, wb_s, fa, fb, *([] if keep is None else [keep.reshape(m)]))
+  down = _down_residual_tiles(c) if add_input else None
+  if down is not None:
+    return _down_residual(h, wo.astype(x.dtype), xf, down).reshape(x.shape)
   # in x's dtype with the residual added after, as the unfused transition rounds: XLA folds the add into the GEMM
   out = jnp.dot(h, wo.astype(x.dtype))
   return (xf + out if add_input else out).reshape(x.shape)
+
+
+def _down_residual_tiles(c):
+  """(block_m, block_n, block_k, warps, stages) of _down_residual where it beats cuBLAS and XLA's add, or None. In a fold
+  the residual is read by the LN statistics and the first projection too, so XLA cannot fold the add into the GEMM
+  and it is a pass of its own. us a call at 512 tokens, hidden 4 c, cuBLAS + add -> this: A100 256 channels 771 ->
+  696, 512: 2,612 -> 2,306 (384: 1,532 -> 2,228, not taken); H100 behind at every width (256: 258 -> 294)."""
+  return (128, 256, 64, 8, 4) if compute_capability() == 80 and c in (256, 512) else None
+
+
+def _down_residual_kernel(h_ref, w_ref, x_ref, o_ref, *, block_k, k):
+  def body(t, acc):
+    ks = pl.ds(pl.multiple_of(t * block_k, block_k), block_k)
+    return acc + _dot(h_ref[:, ks], w_ref[ks, :])
+
+  acc = jax.lax.fori_loop(0, k // block_k, body, jnp.zeros(o_ref.shape, jnp.float32))
+  o_ref[...] = (acc + x_ref[...].astype(jnp.float32)).astype(o_ref.dtype)
+
+
+def _down_residual(h, wo, xf, tiles):
+  """xf + h wo as one tiled GEMM, the residual added in its epilogue."""
+  bm, bn, bk, warps, stages = tiles
+  m, k = h.shape
+  c = wo.shape[1]
+  return pl.pallas_call(
+      functools.partial(_down_residual_kernel, block_k=bk, k=k), grid=(pl.cdiv(m, bm), c // bn),
+      in_specs=[pl.BlockSpec((bm, k), lambda i, j: (i, 0)), pl.BlockSpec((k, bn), lambda i, j: (0, j)),
+                pl.BlockSpec((bm, bn), lambda i, j: (i, j))],
+      out_specs=pl.BlockSpec((bm, bn), lambda i, j: (i, j)), out_shape=jax.ShapeDtypeStruct(xf.shape, xf.dtype),
+      compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=stages), name="glu_transition_down",
+  )(h, wo, xf)
 
 
 @functools.partial(jax.jit, static_argnames=("eps", "add_input", "activation", "block_m", "chunk", "num_warps",
@@ -458,7 +522,7 @@ def fused_glu_transition(x, ln_scale, ln_offset, wa, wb, wo, keep=None, *, eps=1
   assert glu_supported(c, hdim), (c, hdim)
   if _glu_tiled_runs(c, hdim):
     return _glu_tiled(x, ln_scale, ln_offset, wa, wb, wo, keep, eps=eps, add_input=add_input, activation=activation,
-                      tiles=tiles or _GLU_TILES)
+                      tiles=tiles or _glu_tiles(c))
   # swept on sm_120 at 832 tokens: 128 channels 1.00 ms vs 2.06 unfused, 64 channels 0.20 vs 0.71;
   # ROCm takes the AF2 transition's tiles, three 128-channel stages would not fit gfx1151's 64 KB
   wide = c >= 128 and not is_rocm()
@@ -466,6 +530,16 @@ def fused_glu_transition(x, ln_scale, ln_offset, wa, wb, wo, keep=None, *, eps=1
     # the fp32 [block_m, C] accumulator takes the registers: 32 rows x 4 warps, swept on gfx1151 at 256 tokens
     # (256 channels: 8.4 against XLA's 40 ms, 512: 91 against 148)
     block_m, num_warps, num_stages = block_m or 32, num_warps or 4, num_stages or 1
+  if (c == 128 and not is_rocm() and compute_capability() == 90 and block_m is None and num_warps is None
+      and num_stages is None and chunk == 32):
+    # the H100 at 128 channels, swept at 512 tokens: 64-row blocks of 64-column chunks on 4 warps, two stages
+    # (hidden 256: 263 -> 216 us, hidden 512: 417 -> 333)
+    block_m, chunk, num_warps, num_stages = 64, 64, 4, 2
+  elif (c == 128 and not is_rocm() and compute_capability() == 80 and block_m is None and num_warps is None
+        and num_stages is None and chunk == 32):
+    # the A100 the same way: 4 warps (hidden 512: 775 -> 704 us on 128-row blocks and two stages; hidden 256:
+    # 470 -> 445 on 64-row blocks and three)
+    block_m, num_warps, num_stages = (128, 4, 2) if hdim >= 512 else (64, 4, 3)
   block_m = block_m or (128 if wide else 64)
   num_warps = num_warps or (8 if wide else 4)
   num_stages = num_stages or (3 if wide else 1)

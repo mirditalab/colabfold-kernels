@@ -85,16 +85,19 @@ def _chunks(d):
 
 def _kernel(q_ref, k_ref, v_ref, *rest,
             sm_scale, block_q, block_k, sq, d, chunks, gated=False, fp8=False, prefix=False, half=False, group=1,
-            trim=False, log2_bias=False, biased=True):
+            trim=False, log2_bias=False, biased=True, acc16=False, max32=False, sum_cols=16, narrow=None, tail_k=None):
   # gated: a gate [block_q, W] and its bias [W] come first, the output is o * sigmoid(gate + bias)
   # fp8: k and v come in e4m3 (fp8_supported), q is cast here, both dots accumulate in fp32
-  # prefix: the row's count of keys before its first masked one comes first; key blocks wholly inside skip the mask
+  # prefix: the row's count of leading keys before its first masked one comes first; the key blocks wholly inside it
+  # skip the key mask
   # half (CUDA): the scores in f16, the bias (log2 domain, f16) the q.k^T accumulator, packed f16 max, subtract and
   # exp2; the row sum p.1 on the tensor cores
   # log2_bias (ROCm's bf16 path): the bias comes times log2(e) and q is scaled once here, one add a score instead of three
   # trim: after the prefix, the row's count of keys up to its last unmasked one, and the token count past which
   # every query is padding; blocks past the first are skipped, a row with no key or a query past the second writes
   # zeros (a padded row, which averaged its masked keys before)
+  # sum_cols: the columns of the half path's row-sum dot (each one the sum): 8 is a tensor-core tile's width
+  # narrow: (queries, keys) of the tile the last q block runs instead, when its sq % block_q queries fit a smaller one
   bias_ref, *rest = rest if biased else (None, *rest)
   kmask_ref, *rest = rest
   pre_ref, *rest = rest if prefix else (None, *rest)
@@ -112,131 +115,156 @@ def _kernel(q_ref, k_ref, v_ref, *rest,
   # in packed_attention's layout a row past the end of the last batch is past the end of p (column attention over
   # one MSA row reads block_q - 1 rows of [Y, G, H, D] beyond it - an illegal address on a single-sequence fold)
   # group: the grid's first axis is a q block's group of batches (packed_attention's grouped order)
-  q_valid = (pl.program_id(0) // group * block_q + jnp.arange(block_q)) < sq
-  qs = [plgpu.load(q_ref.at[:, pl.dslice(off, w)],
-                   mask=q_valid[:, None] if c is None else q_valid[:, None] & c[None, :], other=0.0)
-        for (off, w), c in zip(chunks, cols)]
-  if fp8:
-    qs = [e4m3(qc) for qc in qs]
-  if half:
-    qs = [(qc.astype(jnp.float32) * (sm_scale * LOG2E)).astype(jnp.float16) for qc in qs]
-  elif log2_bias:
-    qs = [(qc.astype(jnp.float32) * (sm_scale * LOG2E)).astype(qc.dtype) for qc in qs]
-  m_i = jnp.full(block_q, -float('inf'), jnp.float16 if half else jnp.float32)
-  # half: the row sum as p.1 on the tensor cores - in v's padding column d when the head is narrower than its tile,
-  # else as a dot of its own, every one of whose 16 columns is the sum
-  ones_col = half and chunks[-1][0] + chunks[-1][1] > d
-  l_i = jnp.zeros(() if ones_col else (block_q, 16) if half else block_q, jnp.float32)
-  os = [jnp.zeros((block_q, w), jnp.float32) for _, w in chunks]
-
-  def body(j, carry, tail=False, masked=True):
-    # tail: the one key block that runs past Sk; every other block is whole and needs no bounds masks
-    o_prev, m_prev, l_prev = carry
-    # the tail's start is traced: a static one past Sk - block_k fails the slice bounds check its mask makes safe
-    start = jnp.int32(j * block_k) if tail else pl.multiple_of(j * block_k, block_k)
-    kb = (start + jnp.arange(block_k)) < sk if tail else None        # [block_k] in-bounds keys
-    sl = pl.dslice(start, block_k)
+  def run(bq, bk):
+    # the kernel for a tile of bq queries x bk keys: block_q x block_k, or `narrow` for the last q block (see below)
+    nonlocal acc16
+    rq = slice(None) if bq == block_q else pl.ds(0, bq)
+    q_valid = (pl.program_id(0) // group * block_q + jnp.arange(bq)) < sq
+    qs = [plgpu.load(q_ref.at[rq, pl.dslice(off, w)],
+                     mask=q_valid[:, None] if c is None else q_valid[:, None] & c[None, :], other=0.0)
+          for (off, w), c in zip(chunks, cols)]
+    if fp8:
+      qs = [e4m3(qc) for qc in qs]
     if half:
-      return half_body(sl, kb, masked, o_prev, m_prev, l_prev)
-    qk = None
-    for qc, (off, w), c in zip(qs, chunks, cols):
-      m = _and(None if kb is None else kb[:, None], None if c is None else c[None, :])
-      kc = _load(k_ref.at[sl, pl.dslice(off, w)], m, 0.0)
-      part = _dot(qc, kc.T)                    # [block_q, block_k]
-      qk = part if qk is None else qk + part
-    if bias_ref is not None:
-      bias = plgpu.load(bias_ref.at[:, sl], mask=_and(q_valid[:, None], None if kb is None else kb[None, :]), other=0.0)
-      qk = qk + bias if log2_bias else (qk * sm_scale + bias) * LOG2E
-    elif not log2_bias:
-      qk = qk * (sm_scale * LOG2E)
-    if masked:
-      km = _load(kmask_ref.at[sl], kb, False)
-      # masked keys share a finite floor; keys past Sk get none, so a fully masked row averages Sk keys
-      qk = jnp.where(km[None, :], qk, NEG if kb is None else jnp.where(kb, NEG, -jnp.inf)[None, :])
-    m_curr = jnp.max(qk, axis=-1)
-    m_next = jnp.maximum(m_prev, m_curr)
-    corr = exp2(m_prev - m_next)
-    # FP8's shift goes into the row max, once a row instead of 1 FADD a score
-    s = exp2(qk - (m_next - P_SHIFT if fp8 else m_next)[:, None])
-    l_next = corr * l_prev + s.sum(axis=-1)
-    o_next = []
-    for oc, (off, w), c in zip(o_prev, chunks, cols):
-      m = _and(None if kb is None else kb[:, None], None if c is None else c[None, :])
-      vc = _load(v_ref.at[sl, pl.dslice(off, w)], m, 0.0)
-      o_next.append(corr[:, None] * oc + _dot(s.astype(vc.dtype), vc))
-    return o_next, m_next, l_next
+      qs = [(qc.astype(jnp.float32) * (sm_scale * LOG2E)).astype(jnp.float16) for qc in qs]
+    elif log2_bias:
+      qs = [(qc.astype(jnp.float32) * (sm_scale * LOG2E)).astype(qc.dtype) for qc in qs]
+    m_i = jnp.full(bq, -float('inf'), jnp.float16 if half else jnp.float32)
+    # half: the row sum as p.1 on the tensor cores - in v's padding column d when the head is narrower than its tile,
+    # else as a dot of its own, every one of whose 16 columns is the sum
+    ones_col = half and chunks[-1][0] + chunks[-1][1] > d
+    # (the ones column carries the row sum in o's accumulator, which is no place for it in f16)
+    acc16 = acc16 and half and not ones_col
+    l_i = jnp.zeros(() if ones_col else (bq, sum_cols) if half else bq, jnp.float32)
+    os = [jnp.zeros((bq, w), jnp.float16 if half and acc16 else jnp.float32) for _, w in chunks]
 
-  def half_body(sl, kb, masked, o_prev, m_prev, l_prev):
-    qk = None
-    for qc, (off, w), c in zip(qs, chunks, cols):
-      m = _and(None if kb is None else kb[:, None], None if c is None else c[None, :])
-      kc = _load(k_ref.at[sl, pl.dslice(off, w)], m, 0.0).astype(jnp.float16)
-      part = jnp.dot(qc, kc.T, preferred_element_type=jnp.float16)
-      qk = part if qk is None else qk + part
-    # the bias comes negated and is subtracted: added, Triton folds it into the dot's accumulator, whose load the
-    # pipeliner then leaves synchronous; packed_attention pads bias_ref's key axis to a multiple of block_k
-    if bias_ref is not None:
-      bmask = q_valid[:, None] if bias_ref.shape[1] > sk else _and(q_valid[:, None], None if kb is None else kb[None, :])
-      qk = qk - plgpu.load(bias_ref.at[:, sl], mask=bmask, other=0.0)
-    if masked:
-      km = _load(kmask_ref.at[sl], kb, False)
-      qk = jnp.where(km[None, :], qk, NEG16 if kb is None else jnp.where(kb, NEG16, -jnp.inf)[None, :].astype(qk.dtype))
-    elif kb is not None:
-      qk = jnp.where(kb[None, :], qk, -jnp.inf)
-    m_next = jnp.maximum(m_prev, jnp.max(qk, axis=-1))
-    corr = exp2(m_prev.astype(jnp.float32) - m_next.astype(jnp.float32))
-    s = sub_exp2_h(qk, jnp.broadcast_to(m_next[:, None], qk.shape))
-    l_next = l_prev if ones_col else corr[:, None] * l_prev + _dot(s, jnp.ones((block_k, 16), jnp.float16))
-    o_next = []
-    for oc, (off, w), c in zip(o_prev, chunks, cols):
-      m = _and(None if kb is None else kb[:, None], None if c is None else c[None, :])
-      vc = _load(v_ref.at[sl, pl.dslice(off, w)], m, 0.0).astype(jnp.float16)
-      if c is not None and ones_col:
-        vc = jnp.where((off + jnp.arange(w) == d)[None, :], jnp.float16(1), vc)
-      o_next.append(corr[:, None] * oc + _dot(s, vc))
-    return o_next, m_next, l_next
+    def body(j, carry, tail=False, masked=True):
+      # tail: the one key block that runs past Sk; every other block is whole and needs no bounds masks
+      o_prev, m_prev, l_prev = carry
+      # the tail's start is traced: a static one past Sk - bk fails the slice bounds check its mask makes safe
+      # (tail_k: the tail's tile, when its sk % bk keys fit a narrower one)
+      tk = (tail_k or bk) if tail else bk
+      exact = tail and sk % bk == tk  # the tail's keys fill its tile: no bounds masks, and a static start
+      start = (sk // bk) * bk if exact else jnp.int32(j * bk) if tail else pl.multiple_of(j * bk, bk)
+      kb = (start + jnp.arange(tk)) < sk if tail and not exact else None        # [tk] in-bounds keys
+      sl = pl.dslice(start, tk)
+      if half:
+        return half_body(sl, kb, masked, o_prev, m_prev, l_prev, tk)
+      qk = None
+      for qc, (off, w), c in zip(qs, chunks, cols):
+        m = _and(None if kb is None else kb[:, None], None if c is None else c[None, :])
+        kc = _load(k_ref.at[sl, pl.dslice(off, w)], m, 0.0)
+        part = _dot(qc, kc.T)                    # [bq, bk]
+        qk = part if qk is None else qk + part
+      if bias_ref is not None:
+        bias = plgpu.load(bias_ref.at[rq, sl], mask=_and(q_valid[:, None], None if kb is None else kb[None, :]), other=0.0)
+        qk = qk + bias if log2_bias else (qk * sm_scale + bias) * LOG2E
+      elif not log2_bias:
+        qk = qk * (sm_scale * LOG2E)
+      if masked:
+        km = _load(kmask_ref.at[sl], kb, False)
+        # masked keys share a finite floor; keys past Sk get none, so a fully masked row averages Sk keys
+        qk = jnp.where(km[None, :], qk, NEG if kb is None else jnp.where(kb, NEG, -jnp.inf)[None, :])
+      m_curr = jnp.max(qk, axis=-1)
+      m_next = jnp.maximum(m_prev, m_curr)
+      corr = exp2(m_prev - m_next)
+      # FP8's shift goes into the row max, once a row instead of 1 FADD a score
+      s = exp2(qk - (m_next - P_SHIFT if fp8 else m_next)[:, None])
+      l_next = corr * l_prev + s.sum(axis=-1)
+      o_next = []
+      for oc, (off, w), c in zip(o_prev, chunks, cols):
+        m = _and(None if kb is None else kb[:, None], None if c is None else c[None, :])
+        vc = _load(v_ref.at[sl, pl.dslice(off, w)], m, 0.0)
+        o_next.append(corr[:, None] * oc + _dot(s.astype(vc.dtype), vc))
+      return o_next, m_next, l_next
 
-  carry = (os, m_i, l_i)
-  whole = sk // block_k
-  if trim:
-    end = jnp.where(pl.program_id(0) // group * block_q < lim_ref[0], (end_ref[0] + (block_k - 1)) // block_k, 0)
-    whole = jnp.minimum(end, whole)
-  if prefix:
-    full = jnp.minimum(pre_ref[0] // block_k, whole)
-    carry = jax.lax.fori_loop(0, full, functools.partial(body, masked=False), carry)
-    carry = jax.lax.fori_loop(full, whole, body, carry)
-  else:
-    carry = jax.lax.fori_loop(0, whole, body, carry)
-  if sk % block_k and trim:
-    # the tail block when the row's keys reach it: a loop of zero or one step
-    carry = jax.lax.fori_loop(sk // block_k, end, functools.partial(body, tail=True), carry)
-  elif sk % block_k:
-    carry = body(sk // block_k, carry, tail=True)
-  os, m_i, l_i = carry
-  if half:
-    off, w = chunks[-1]
-    l_i = (jnp.sum(jnp.where((off + jnp.arange(w) == d)[None, :], os[-1], 0.0), axis=1) if ones_col
-           else jnp.max(l_i, axis=1))
-    m_i = m_i.astype(jnp.float32)
-  if lse_ref is not None:
-    # log2 domain, which is what the backward's exp2 wants
-    plgpu.store(lse_ref, m_i + jnp.log2(l_i), mask=q_valid)
-  if trim:
-    # no key ran, or a query past the limit: zeros, not 0 / 0, nor whatever unwritten q, gate or bias rows hold
-    empty = (l_i <= 0) | ((pl.program_id(0) // group * block_q + jnp.arange(block_q)) >= lim_ref[0])
-    l_i = jnp.where(empty, jnp.inf, l_i)
-  inv_l = (1.0 / l_i)[:, None]
-  for oc, (off, w), c in zip(os, chunks, cols):
-    m = q_valid[:, None] if c is None else q_valid[:, None] & c[None, :]
-    o = oc * inv_l
-    if gated:
-      g = plgpu.load(g_ref.at[:, pl.dslice(off, w)], mask=m, other=0.0).astype(jnp.float32)
-      gb = (gb_ref[pl.dslice(off, w)] if c is None else
-            plgpu.load(gb_ref.at[pl.dslice(off, w)], mask=c, other=0.0)).astype(jnp.float32)
-      o = o * sigmoid(g + gb[None, :])
+    def half_body(sl, kb, masked, o_prev, m_prev, l_prev, tk):
+      qk = None
+      for qc, (off, w), c in zip(qs, chunks, cols):
+        m = _and(None if kb is None else kb[:, None], None if c is None else c[None, :])
+        kc = _load(k_ref.at[sl, pl.dslice(off, w)], m, 0.0).astype(jnp.float16)
+        part = jnp.dot(qc, kc.T, preferred_element_type=jnp.float16)
+        qk = part if qk is None else qk + part
+      # the bias comes negated and is subtracted: added, Triton folds it into the dot's accumulator, whose load the
+      # pipeliner then leaves synchronous; packed_attention pads bias_ref's key axis to a multiple of bk
+      if bias_ref is not None:
+        bmask = (q_valid[:, None] if bias_ref.shape[1] >= -(-sk // bk) * bk else
+                 _and(q_valid[:, None], None if kb is None else kb[None, :]))
+        qk = qk - plgpu.load(bias_ref.at[rq, sl], mask=bmask, other=0.0)
+      if masked:
+        km = _load(kmask_ref.at[sl], kb, False)
+        qk = jnp.where(km[None, :], qk, NEG16 if kb is None else jnp.where(kb, NEG16, -jnp.inf)[None, :].astype(qk.dtype))
+      elif kb is not None:
+        qk = jnp.where(kb[None, :], qk, -jnp.inf)
+      if max32:
+        m_next = jnp.maximum(m_prev, jnp.max(qk.astype(jnp.float32), axis=-1).astype(jnp.float16))
+      else:
+        m_next = jnp.maximum(m_prev, jnp.max(qk, axis=-1))
+      corr = exp2(m_prev.astype(jnp.float32) - m_next.astype(jnp.float32))
+      s = sub_exp2_h(qk, jnp.broadcast_to(m_next[:, None], qk.shape))
+      l_next = l_prev if ones_col else corr[:, None] * l_prev + _dot(s, jnp.ones((tk, sum_cols), jnp.float16))
+      o_next = []
+      for oc, (off, w), c in zip(o_prev, chunks, cols):
+        m = _and(None if kb is None else kb[:, None], None if c is None else c[None, :])
+        vc = _load(v_ref.at[sl, pl.dslice(off, w)], m, 0.0).astype(jnp.float16)
+        if c is not None and ones_col:
+          vc = jnp.where((off + jnp.arange(w) == d)[None, :], jnp.float16(1), vc)
+        if acc16:
+          # P.V accumulated in f16 (P <= 1): half the output's registers, as the A100's hand kernel holds it
+          o_next.append(corr.astype(jnp.float16)[:, None] * oc + jnp.dot(s, vc, preferred_element_type=jnp.float16))
+        else:
+          o_next.append(corr[:, None] * oc + _dot(s, vc))
+      return o_next, m_next, l_next
+
+    carry = (os, m_i, l_i)
+    whole = sk // bk
     if trim:
-      o = jnp.where(empty[:, None], 0.0, o)
-    plgpu.store(o_ref.at[:, pl.dslice(off, w)], o.astype(o_ref.dtype), mask=m)
+      end = jnp.where(pl.program_id(0) // group * block_q < lim_ref[0], (end_ref[0] + (bk - 1)) // bk, 0)
+      whole = jnp.minimum(end, whole)
+    if prefix:
+      full = jnp.minimum(pre_ref[0] // bk, whole)
+      carry = jax.lax.fori_loop(0, full, functools.partial(body, masked=False), carry)
+      carry = jax.lax.fori_loop(full, whole, body, carry)
+    else:
+      carry = jax.lax.fori_loop(0, whole, body, carry)
+    if sk % bk and trim:
+      # the tail block when the row's keys reach it: a loop of zero or one step
+      carry = jax.lax.fori_loop(sk // bk, end, functools.partial(body, tail=True), carry)
+    elif sk % bk:
+      carry = body(sk // bk, carry, tail=True)
+    os, m_i, l_i = carry
+    if half:
+      off, w = chunks[-1]
+      l_i = (jnp.sum(jnp.where((off + jnp.arange(w) == d)[None, :], os[-1], 0.0), axis=1) if ones_col
+             else jnp.max(l_i, axis=1))
+      m_i = m_i.astype(jnp.float32)
+    if lse_ref is not None:
+      # log2 domain, which is what the backward's exp2 wants
+      plgpu.store(lse_ref.at[rq], m_i + jnp.log2(l_i), mask=q_valid)
+    if trim:
+      # no key ran, or a query past the limit: zeros, not 0 / 0, nor whatever unwritten q, gate or bias rows hold
+      empty = (l_i <= 0) | ((pl.program_id(0) // group * block_q + jnp.arange(bq)) >= lim_ref[0])
+      l_i = jnp.where(empty, jnp.inf, l_i)
+    inv_l = (1.0 / l_i)[:, None]
+    for oc, (off, w), c in zip(os, chunks, cols):
+      m = q_valid[:, None] if c is None else q_valid[:, None] & c[None, :]
+      o = oc * inv_l
+      if gated:
+        g = plgpu.load(g_ref.at[rq, pl.dslice(off, w)], mask=m, other=0.0).astype(jnp.float32)
+        gb = (gb_ref[pl.dslice(off, w)] if c is None else
+              plgpu.load(gb_ref.at[pl.dslice(off, w)], mask=c, other=0.0)).astype(jnp.float32)
+        o = o * sigmoid(g + gb[None, :])
+      if trim:
+        o = jnp.where(empty[:, None], 0.0, o)
+      plgpu.store(o_ref.at[rq, pl.dslice(off, w)], o.astype(o_ref.dtype), mask=m)
+
+  if narrow:
+    # the last q block holds only sq % block_q queries: a tile `narrow` queries high does their work
+    last = pl.program_id(0) // group == sq // block_q
+    pl.when(last)(lambda: run(*narrow))
+    pl.when(jnp.logical_not(last))(lambda: run(block_q, block_k))
+  else:
+    run(block_q, block_k)
 
 
 @functools.partial(jax.jit, static_argnames=(
@@ -546,5 +574,6 @@ def ref_attn(q, k, v, bias, kmask, sm_scale):
   logits = jnp.where(kmask[:, None, None, :], logits, NEG)
   w = jax.nn.softmax(logits.astype(jnp.float32), axis=-1).astype(v.dtype)
   return jnp.einsum('nhqk,nhkd->nhqd', w, v)
+
 
 
